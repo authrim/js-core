@@ -5,6 +5,7 @@
  * Uses 2-step pattern: buildAuthorizationUrl() + handleCallback()
  */
 
+import { tokenResponseToTokenSet } from '../token/response.js';
 import type { HttpClient, HttpResponse } from '../providers/http.js';
 import type { OIDCDiscoveryDocument } from '../types/oidc.js';
 import type { TokenSet, TokenResponse } from '../types/token.js';
@@ -13,7 +14,7 @@ import type { PKCEPair } from './pkce.js';
 import { AuthrimError } from '../types/errors.js';
 import { getIdTokenNonce, decodeIdToken, isJwtExpired } from '../utils/jwt.js';
 import { timingSafeEqual } from '../utils/timing-safe.js';
-import { normalizeIssuer } from '../client/discovery.js';
+import type { JwtVerifier } from '../client/config.js';
 import type { IDiagnosticLogger } from '../debug/diagnostic-logger.js';
 
 /**
@@ -82,6 +83,7 @@ export interface BuildAuthorizationUrlOptions {
    * Required when server sets require_signed_request_object=true.
    */
   useJar?: boolean;
+  responseMode?: 'query' | 'query.jwt';
 }
 
 /**
@@ -171,7 +173,8 @@ export class AuthorizationCodeFlow {
 
   constructor(
     private readonly http: HttpClient,
-    private readonly clientId: string
+    private readonly clientId: string,
+    private readonly verifyJwt?: JwtVerifier
   ) {}
 
   /**
@@ -213,6 +216,8 @@ export class AuthorizationCodeFlow {
       );
     }
 
+    if (options.usePar || options.useJar)
+      throw new AuthrimError('configuration_error', 'Use AuthrimClient to orchestrate PAR/JAR');
     const endpoint = discovery.authorization_endpoint;
     const params = new URLSearchParams();
 
@@ -258,6 +263,10 @@ export class AuthorizationCodeFlow {
     if (options.extraParams) {
       // Security parameters that MUST NOT be overwritten
       const protectedParams = new Set([
+        'request',
+        'request_uri',
+        'response_mode',
+        'dpop_jkt',
         'client_id',
         'response_type',
         'redirect_uri',
@@ -445,7 +454,13 @@ export class AuthorizationCodeFlow {
     if (tokenResponse.id_token) {
       let claims;
       try {
-        claims = decodeIdToken(tokenResponse.id_token);
+        claims = this.verifyJwt
+          ? ((await this.verifyJwt(
+              tokenResponse.id_token,
+              discovery,
+              discovery.id_token_signing_alg_values_supported
+            )) as unknown as ReturnType<typeof decodeIdToken>)
+          : decodeIdToken(tokenResponse.id_token);
       } catch {
         this.diagnosticLogger?.logAuthDecision({
           decision: 'deny',
@@ -456,8 +471,10 @@ export class AuthorizationCodeFlow {
       }
 
       // 1. Issuer check: iss MUST match the expected issuer (§3.1.3.7 #2)
-      const expectedIssuer = normalizeIssuer(discovery.issuer);
-      const actualIssuer = normalizeIssuer(claims.iss ?? '');
+      if (typeof claims.sub !== 'string' || !claims.sub)
+        throw new AuthrimError('invalid_id_token', 'ID token subject is required');
+      const expectedIssuer = discovery.issuer;
+      const actualIssuer = claims.iss;
       if (actualIssuer !== expectedIssuer) {
         this.diagnosticLogger?.logTokenValidation({
           step: 'issuer-check',
@@ -552,14 +569,14 @@ export class AuthorizationCodeFlow {
         actual: claims.exp,
       });
 
-      if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat)) {
+      if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat) || claims.iat > now + 60) {
         throw new AuthrimError('invalid_id_token', 'ID token iat claim is required');
       }
 
       // OIDC Core §3.1.2.1: max_age requires an auth_time claim and freshness check.
       if (options.maxAge !== undefined) {
         const authTime = claims.auth_time;
-        if (typeof authTime !== 'number') {
+        if (typeof authTime !== 'number' || !Number.isFinite(authTime) || authTime > now + 60) {
           this.diagnosticLogger?.logTokenValidation({
             step: 'auth-time-check',
             tokenType: 'id_token',
@@ -607,7 +624,7 @@ export class AuthorizationCodeFlow {
         tokenType: 'id_token',
         result: 'pass',
         details: {
-          method: 'tls-backchannel',
+          method: this.verifyJwt ? 'jwt-signature' : 'tls-backchannel',
           note: 'Signature verification delegated to TLS (OIDC Core §3.1.3.7 #6): token received via authenticated token endpoint',
         },
       });
@@ -656,28 +673,7 @@ export class AuthorizationCodeFlow {
       });
     }
 
-    // Calculate expiresAt (epoch seconds)
-    const now = Math.floor(Date.now() / 1000);
-    const expiresAt = tokenResponse.expires_in ? now + tokenResponse.expires_in : now + 3600; // Default to 1 hour if not provided
-
-    // Build token set
-    const tokenSet: TokenSet = {
-      accessToken: tokenResponse.access_token,
-      tokenType: tokenResponse.token_type === 'DPoP' ? 'DPoP' : 'Bearer',
-      expiresAt,
-      refreshToken: tokenResponse.refresh_token,
-      idToken: tokenResponse.id_token,
-      scope: tokenResponse.scope,
-    };
-    if (tokenResponse.refresh_token_expires_in !== undefined) {
-      tokenSet.refreshTokenExpiresIn = tokenResponse.refresh_token_expires_in;
-    }
-    if (tokenResponse.refresh_token_expires_at_unix !== undefined) {
-      tokenSet.refreshTokenExpiresAt = tokenResponse.refresh_token_expires_at_unix;
-    }
-    if (tokenResponse.refresh_token_expires_at !== undefined) {
-      tokenSet.refreshTokenExpiresAtIso = tokenResponse.refresh_token_expires_at;
-    }
+    const tokenSet = tokenResponseToTokenSet(tokenResponse);
 
     // Log successful authentication
     this.diagnosticLogger?.logAuthDecision({

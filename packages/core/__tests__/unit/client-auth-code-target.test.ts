@@ -70,4 +70,37 @@ describe('AuthrimClient authorization code token target', () => {
     ]);
     expect(requestBody.get('audience')).toBe('https://api.example.com');
   });
+  it('rejects pre-logout callbacks after reload without enumerable storage, and accepts a new attempt', async () => {
+    const issuer = 'https://auth.example.com',
+      redirectUri = 'https://app.example.com/callback';
+    const base = createMockStorage();
+    const storage = { get: base.get, set: base.set, remove: base.remove, clear: base.clear };
+    const http = createMockHttp();
+    let nonce = '';
+    http.setHandler((url) => ({
+      ok: true,
+      status: 200,
+      data: url.endsWith('/.well-known/openid-configuration')
+        ? createMockDiscoveryDocument(issuer)
+        : createMockTokenResponse({ id_token: createMockIdToken({ nonce }) }),
+    }));
+    const config = { issuer, clientId: 'test-client', storage, http, crypto: createMockCrypto() };
+    const client = await createAuthrimClient(config);
+    const first = new URL((await client.buildAuthorizationUrl({ redirectUri })).url);
+    nonce = first.searchParams.get('nonce')!;
+    const callback = `${redirectUri}?code=old-code&state=${first.searchParams.get('state')}`;
+    await client.logout();
+    const reloaded = await createAuthrimClient(config);
+    await expect(reloaded.handleCallback(callback)).rejects.toMatchObject({
+      code: 'invalid_state',
+    });
+    expect(http.calls.some((call) => call.url === `${issuer}/token`)).toBe(false);
+    expect(await reloaded.token.getTokens()).toBeNull();
+    const current = new URL((await reloaded.buildAuthorizationUrl({ redirectUri })).url);
+    nonce = current.searchParams.get('nonce')!;
+    await reloaded.handleCallback(
+      `${redirectUri}?code=new-code&state=${current.searchParams.get('state')}`
+    );
+    expect((await reloaded.token.getTokens())?.accessToken).toBeTruthy();
+  });
 });

@@ -41,7 +41,8 @@ export async function buildClientAuthentication(
   switch (credentials.method) {
     case 'client_secret_basic': {
       // RFC 6749 §2.3.1 - HTTP Basic Authentication
-      const encodedCredentials = btoa(`${clientId}:${credentials.clientSecret}`);
+      const encode = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
+      const encodedCredentials = btoa(`${encode(clientId)}:${encode(credentials.clientSecret)}`);
       headers['Authorization'] = `Basic ${encodedCredentials}`;
       break;
     }
@@ -78,20 +79,14 @@ export async function buildClientAuthentication(
       }
 
       bodyParams['client_id'] = clientId;
-      bodyParams['client_assertion_type'] = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+      bodyParams['client_assertion_type'] =
+        'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
       bodyParams['client_assertion'] = assertion;
       break;
     }
 
     case 'none': {
       // Public client - only client_id in body
-      // SECURITY: Require explicit opt-in for insecure auth
-      if (!('dangerouslyAllowInsecure' in credentials) || credentials.dangerouslyAllowInsecure !== true) {
-        throw new AuthrimError(
-          'insecure_client_auth',
-          'Client authentication method "none" requires dangerouslyAllowInsecure: true'
-        );
-      }
       bodyParams['client_id'] = clientId;
       break;
     }

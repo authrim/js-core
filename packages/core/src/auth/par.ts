@@ -87,9 +87,17 @@ export class PARClient {
       }
     }
 
+    if (request.request) body.set('request', request.request);
+    if (request.responseMode) body.set('response_mode', request.responseMode);
+    if (request.dpopJkt) body.set('dpop_jkt', request.dpopJkt);
+
     // Extra custom parameters (with security parameter protection)
     if (request.extraParams) {
       const protectedParams = new Set([
+        'request',
+        'request_uri',
+        'response_mode',
+        'dpop_jkt',
         'client_id',
         'response_type',
         'redirect_uri',

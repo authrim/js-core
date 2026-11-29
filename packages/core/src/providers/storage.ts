@@ -18,6 +18,8 @@
  * but providing them enables automatic cleanup of expired state entries.
  */
 export interface AuthrimStorage {
+  /** Optional cross-instance lock for shared token stores. */
+  withLock?<T>(key: string, operation: () => Promise<T>): Promise<T>;
   /**
    * Get a value from storage
    *

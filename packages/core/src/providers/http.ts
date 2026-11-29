@@ -9,6 +9,8 @@
  * HTTP request options
  */
 export interface HttpOptions {
+  /** Credentialed requests must not follow redirects to another endpoint. */
+  redirect?: 'error' | 'manual' | 'follow';
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
   headers?: Record<string, string>;
   body?: string | FormData | URLSearchParams;

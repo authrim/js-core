@@ -6,6 +6,17 @@ import type { HttpClient } from '../providers/http.js';
 import type { CryptoProvider } from '../providers/crypto.js';
 import type { AuthrimStorage } from '../providers/storage.js';
 import type { DPoPAlgorithm } from '../types/dpop.js';
+import type { ClientCredentials } from '../types/client-auth.js';
+import type { JARBuilderConfig } from '../types/jar.js';
+import type { OIDCDiscoveryDocument } from '../types/oidc.js';
+import { AuthrimError } from '../types/errors.js';
+
+export type SecurityProfile = 'standard' | 'fapi2' | 'fapi2-message-signing';
+export type JwtVerifier = (
+  jwt: string,
+  discovery: OIDCDiscoveryDocument,
+  algorithms: readonly string[]
+) => Promise<Record<string, unknown>>;
 
 /**
  * Endpoint overrides
@@ -53,6 +64,21 @@ export interface DPoPOptions {
  * Authrim Client Configuration
  */
 export interface AuthrimClientConfig {
+  /** Security requirements applied as a unit. Browser public clients use standard. */
+  security?: SecurityProfile;
+  clientAuthentication?: ClientCredentials;
+  /** Required for signed ID tokens/JARM in FAPI mode; provided by platform SDKs. */
+  verifyJwt?: JwtVerifier;
+  requestObject?: JARBuilderConfig;
+  /** Short-lived authorization transactions, separate from token storage. */
+  transactionStorage?: AuthrimStorage;
+  resource?: string | string[];
+  audience?: string;
+  /** Additional trusted API origins for authenticated requests. */
+  allowedOrigins?: string[];
+  /** Resource/audience of the self Check API. Defaults to the issuer. */
+  checkResource?: string;
+
   /**
    * OpenID Connect issuer URL
    *
@@ -159,8 +185,24 @@ export interface AuthrimClientConfig {
  * Resolved configuration with defaults applied
  */
 export interface ResolvedConfig extends Required<
-  Omit<AuthrimClientConfig, 'endpoints' | 'redirectUri' | 'hashOptions' | 'dpop'>
+  Omit<
+    AuthrimClientConfig,
+    | 'endpoints'
+    | 'redirectUri'
+    | 'hashOptions'
+    | 'dpop'
+    | 'clientAuthentication'
+    | 'verifyJwt'
+    | 'requestObject'
+    | 'resource'
+    | 'audience'
+  >
 > {
+  clientAuthentication?: ClientCredentials;
+  verifyJwt?: JwtVerifier;
+  requestObject?: JARBuilderConfig;
+  resource?: string | string[];
+  audience?: string;
   endpoints?: EndpointOverrides;
   redirectUri?: string;
   hashOptions: Required<HashOptions>;
@@ -171,8 +213,38 @@ export interface ResolvedConfig extends Required<
  * Apply defaults to configuration
  */
 export function resolveConfig(config: AuthrimClientConfig): ResolvedConfig {
+  const security = config.security ?? 'standard';
+  if (!['standard', 'fapi2', 'fapi2-message-signing'].includes(security))
+    throw new AuthrimError('configuration_error', 'Unknown security profile');
+  if (
+    security !== 'standard' &&
+    (config.clientAuthentication?.method !== 'private_key_jwt' ||
+      !config.verifyJwt ||
+      config.dpop?.tokenRequests === false ||
+      config.endpoints)
+  ) {
+    throw new AuthrimError(
+      'configuration_error',
+      'FAPI requires private_key_jwt, a JWT verifier, DPoP and discovery endpoints'
+    );
+  }
+  if (
+    security === 'fapi2-message-signing' &&
+    (!config.requestObject ||
+      !['PS256', 'ES256', 'EdDSA'].includes(config.requestObject.algorithm ?? 'RS256'))
+  )
+    throw new AuthrimError(
+      'configuration_error',
+      'Message Signing requires a requestObject signer'
+    );
+  if (security !== 'standard' && new URL(config.issuer).protocol !== 'https:')
+    throw new AuthrimError('configuration_error', 'FAPI requires HTTPS');
   return {
     ...config,
+    security,
+    transactionStorage: config.transactionStorage ?? config.storage,
+    allowedOrigins: config.allowedOrigins ?? [],
+    checkResource: config.checkResource ?? config.issuer.replace(/\/+$/, ''),
     scopes: config.scopes ?? ['openid', 'profile'],
     flowEngine: config.flowEngine ?? false,
     discoveryCacheTtlMs: config.discoveryCacheTtlMs ?? 3600 * 1000,
@@ -182,7 +254,7 @@ export function resolveConfig(config: AuthrimClientConfig): ResolvedConfig {
       hashLength: config.hashOptions?.hashLength ?? 16,
     },
     dpop: {
-      tokenRequests: config.dpop?.tokenRequests ?? false,
+      tokenRequests: config.dpop?.tokenRequests ?? security !== 'standard',
       algorithm: config.dpop?.algorithm ?? 'ES256',
     },
   };

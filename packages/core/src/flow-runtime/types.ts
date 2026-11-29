@@ -9,6 +9,10 @@ export type FlowRuntimeComponent =
   | 'account_action'
   | 'completion'
   | 'condition'
+  | 'credential_claims'
+  | 'credential_offer'
+  | 'credential_presentation'
+  | 'verified_attribute'
   | `custom:${string}`;
 
 export interface FlowRuntimeStep {
@@ -18,8 +22,11 @@ export interface FlowRuntimeStep {
   render: boolean;
   capability_ids?: string[];
   bindings?: Record<string, unknown>;
-  content?: Record<string, unknown>;
-  config?: Record<string, unknown>;
+  content?: Record<string, unknown> & { consent_policy?: FlowRuntimeConsentPolicyContent };
+  config?: Record<string, unknown> & {
+    screen?: FlowRuntimeScreen | null;
+    output_handles?: string[];
+  };
 }
 
 export interface FlowRuntimeConsentPolicyOption {
@@ -77,6 +84,8 @@ export interface FlowRuntimeInteraction {
   current_node_id: string | null;
   current_step_id: string | null;
   expires_at: number;
+  current_visit_id?: string | null;
+  cancel_available?: boolean;
 }
 
 export interface FlowRuntimeStartRequest {
@@ -91,9 +100,12 @@ export interface FlowRuntimeStartRequest {
   requested_locale?: string;
   authorization_challenge_id?: string;
   saml_request_id?: string;
+  saml_login_nonce?: string;
   saml_sp_entity_id?: string;
   return_to?: string;
   resume_interaction_id?: string;
+  /** Original credential visit; confirmed only from server-recorded forward ancestry. */
+  resume_authentication?: { step_id: string; visit_id: string; method: string };
   contract_hash?: string;
   signature?: string;
 }
@@ -111,6 +123,16 @@ export interface FlowRuntimeStartResponse {
   signature: string;
   expires_in: number;
   resumed: boolean;
+  /** Present when a signed resume recovers a completed interaction for its live session. */
+  output?: FlowRuntimeSubmitResponse['output'];
+  back_screens?: string[];
+  authentication_continuation?: {
+    step_id: string;
+    visit_id: string;
+    method: string;
+    current_step_id: string;
+    current_visit_id: string;
+  };
 }
 
 export interface FlowRuntimeSubmitRequest {
@@ -119,7 +141,8 @@ export interface FlowRuntimeSubmitRequest {
   selected_handle?: string;
   contract_hash: string;
   signature: string;
-  input?: unknown;
+  input?: FlowRuntimeInput;
+  visit_id?: string;
 }
 
 export interface FlowRuntimeSubmitResponse {
@@ -132,6 +155,28 @@ export interface FlowRuntimeSubmitResponse {
     protocol_continuation?: Record<string, unknown>;
     redirect_url?: string;
   } | null;
+  back_screens?: string[];
+}
+
+export interface FlowRuntimeBackRequest {
+  step_id: string;
+  node_id?: string;
+  target_screen: string;
+  contract_hash: string;
+  signature: string;
+  visit_id?: string;
+}
+
+export interface FlowRuntimeCancelRequest {
+  contract_hash: string;
+  signature: string;
+  step_id?: string;
+  node_id?: string;
+}
+
+export interface FlowRuntimeCancelResponse {
+  redirect_url?: string;
+  form_post?: { action: string; fields: Array<[string, string]> };
 }
 
 export interface FlowRuntimeEmailVerificationChallenge {
@@ -171,5 +216,76 @@ export interface FlowRuntimeFailureBody {
   category?: string;
   action?: string;
   interaction_id?: string;
+  [key: string]: unknown;
+}
+
+/** Resolved, localized screen supplied by the server. The server validates submitted answers. */
+export interface FlowRuntimeScreen {
+  id: string;
+  screen_key: string;
+  display_name: string;
+  description?: string | null;
+  screen_kind:
+    | 'registration'
+    | 'profile_completion'
+    | 'login'
+    | 'consent'
+    | 'code_input'
+    | 'account'
+    | 'custom';
+  fields: FlowRuntimeScreenField[];
+  settings?: Record<string, unknown>;
+}
+
+export interface FlowRuntimeScreenField {
+  field: string;
+  label: string;
+  required: boolean;
+  block_type?:
+    | 'identity_field'
+    | 'select'
+    | 'radio'
+    | 'checkbox'
+    | 'auth_widget'
+    | 'code_input_widget'
+    | 'consent_widget'
+    | 'heading'
+    | 'text'
+    | 'layout_row'
+    | 'link'
+    | 'divider'
+    | 'security_verification'
+    | 'guest_login_widget'
+    | 'auth_switch_link'
+    | `account_${string}`;
+  block_id?: string;
+  value_type?: 'text' | 'boolean' | null;
+  auth_method?: string | null;
+  code_input_mode?: 'auto' | 'mail_otp' | 'totp' | null;
+  text?: string | null;
+  help_text?: string | null;
+  placeholder?: string | null;
+  options?: Array<{ value: string; label: string }>;
+  display_condition?: {
+    mode: 'always' | 'feature_enabled' | 'hidden';
+    feature?: string | null;
+  } | null;
+  layout_columns?: number | null;
+  layout_column?: number | null;
+  show_label?: boolean;
+  href?: string | null;
+  link_action?: 'url' | 'next' | 'back' | 'skip' | 'exit' | null;
+  link_exit?: string | null;
+  link_style?: 'text' | 'button' | null;
+  consent_display?: 'modal' | 'inline' | null;
+  consent_require_scroll?: boolean | null;
+  store_to_profile?: boolean;
+  answer_targets?: Array<'flow_event' | 'record'>;
+}
+
+export interface FlowRuntimeInput {
+  fields?: Record<string, string | boolean | null>;
+  consent_item_decisions?: Record<string, 'granted' | 'denied' | 'selected'>;
+  consent_item_selected_values?: Record<string, string>;
   [key: string]: unknown;
 }

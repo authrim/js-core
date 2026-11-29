@@ -6,14 +6,14 @@ Official JavaScript/TypeScript SDK for [Authrim](https://github.com/sgrastar/aut
 
 This monorepo contains the official client libraries for integrating with Authrim:
 
-| Package | Description | Status |
-|---------|-------------|--------|
-| `@authrim/core` | Platform-agnostic core library | ✅ Available |
-| `@authrim/web` | Browser implementation | ✅ Available |
-| `@authrim/sveltekit` | SvelteKit integration | ✅ Available |
-| `@authrim/react` | React hooks and components | 🚧 Planned |
-| `@authrim/vue` | Vue.js integration | 🚧 Planned |
-| `@authrim/server` | Node.js server-side implementation | ✅ Available |
+| Package              | Description                        | Status       |
+| -------------------- | ---------------------------------- | ------------ |
+| `@authrim/core`      | Platform-agnostic core library     | ✅ Available |
+| `@authrim/web`       | Browser implementation             | ✅ Available |
+| `@authrim/sveltekit` | SvelteKit integration              | ✅ Available |
+| `@authrim/react`     | React hooks and components         | 🚧 Planned   |
+| `@authrim/vue`       | Vue.js integration                 | 🚧 Planned   |
+| `@authrim/server`    | Node.js server-side implementation | ✅ Available |
 
 **Note**: For most applications, you'll use a framework-specific package (e.g., `@authrim/react`) which includes `@authrim/core` as a dependency and provides platform-specific implementations.
 
@@ -22,7 +22,7 @@ This monorepo contains the official client libraries for integrating with Authri
 ### Core Features (`@authrim/core`)
 
 - **Authorization Code Flow with PKCE** - RFC 7636 compliant
-- **DPoP Primitives** - Proof generation, nonce handling, and sender-constrained token support for platform SDKs
+- **DPoP lifecycle** - Automatic code/refresh/exchange/API proofs, scoped nonces, and sender-constrained tokens
 - **Automatic Token Refresh** - With request coalescing for concurrent calls
 - **Token Exchange** - RFC 8693 for delegation and cross-service scenarios
 - **Token Introspection** - RFC 7662 server-side validation
@@ -76,6 +76,14 @@ If you're building a custom integration or a new platform package:
 ```bash
 npm install @authrim/core
 ```
+
+## Configured authentication and authorization
+
+Set `redirectUri`, `scopes`, and `resource` once. `buildAuthorizationUrl()` applies S256 PKCE and server-required PAR automatically. Supply `transactionStorage` separately from token storage for redirect-based platforms. Enable `dpop.tokenRequests` with a DPoP-capable crypto provider to share the key across token operations and resource requests.
+
+`client.authorization.get()` returns a disclosure-preserving display snapshot. `check(permission)` and `checkBatch(permissions)` call the unified RBAC/ABAC/ReBAC Check API. `checkResource` selects its audience; permitted token exchange does not replace the primary application token. Trusted backends can use `AuthorizationClient.server()` with a tenant-scoped Check key and trusted resource context. Never send such keys or server-contract checks from browser code.
+
+`security: 'fapi2'` requires a confidential `clientAuthentication` signer and `verifyJwt` provider. `fapi2-message-signing` additionally requires an approved `requestObject` signer and applies JAR/JARM. Web supplies standard-profile browser providers; FAPI runs on a confidential backend. Local support does not imply OIDF certification.
 
 ## Quick Start
 
@@ -153,9 +161,9 @@ import { createAuthrimClient } from '@authrim/core';
 const client = await createAuthrimClient({
   issuer: 'https://your-idp.com',
   clientId: 'your-client-id',
-  crypto: yourCryptoProvider,    // CryptoProvider interface
-  storage: yourStorageProvider,  // AuthrimStorage interface
-  http: yourHttpProvider,        // HttpClient interface
+  crypto: yourCryptoProvider, // CryptoProvider interface
+  storage: yourStorageProvider, // AuthrimStorage interface
+  http: yourHttpProvider, // HttpClient interface
 });
 
 // Start login
@@ -219,7 +227,7 @@ const { logoutUrl } = await client.logout({
 ### Events
 
 ```typescript
-client.on('token:refreshed', ({ tokens }) => {
+client.on('token:refreshed', ({ expiresAt }) => {
   console.log('Token refreshed');
 });
 
@@ -265,8 +273,10 @@ When using `@authrim/core` directly, implement these interfaces:
 
 ```typescript
 interface CryptoProvider {
-  randomBytes(length: number): Uint8Array;
-  sha256(data: string | Uint8Array): Promise<Uint8Array>;
+  randomBytes(length: number): Promise<Uint8Array>;
+  sha256(data: string): Promise<Uint8Array>;
+  generateCodeVerifier(): Promise<string>;
+  generateCodeChallenge(verifier: string): Promise<string>;
 }
 
 interface AuthrimStorage {
@@ -284,16 +294,16 @@ interface HttpClient {
 
 ## Standards Compliance
 
-| Standard | Status |
-|----------|--------|
-| OAuth 2.0 (RFC 6749) | ✅ Authorization Code Flow |
-| PKCE (RFC 7636) | ✅ S256 method |
-| Token Introspection (RFC 7662) | ✅ Full support |
-| Token Revocation (RFC 7009) | ✅ Full support |
-| Token Exchange (RFC 8693) | ✅ Full support |
-| OpenID Connect Core 1.0 | ✅ Core features |
-| OIDC Discovery | ✅ Full support |
-| OIDC RP-Initiated Logout | ✅ Full support |
+| Standard                       | Status                     |
+| ------------------------------ | -------------------------- |
+| OAuth 2.0 (RFC 6749)           | ✅ Authorization Code Flow |
+| PKCE (RFC 7636)                | ✅ S256 method             |
+| Token Introspection (RFC 7662) | ✅ Full support            |
+| Token Revocation (RFC 7009)    | ✅ Full support            |
+| Token Exchange (RFC 8693)      | ✅ Full support            |
+| OpenID Connect Core 1.0        | ✅ Core features           |
+| OIDC Discovery                 | ✅ Full support            |
+| OIDC RP-Initiated Logout       | ✅ Full support            |
 
 ## Project Structure
 

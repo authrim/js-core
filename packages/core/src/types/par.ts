@@ -7,6 +7,9 @@
  * PAR request parameters
  */
 export interface PARRequest {
+  request?: string;
+  responseMode?: string;
+  dpopJkt?: string;
   /** Redirect URI (required) */
   redirectUri: string;
   /** Scopes to request (default: 'openid profile') */

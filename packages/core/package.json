@@ -1,6 +1,6 @@
 {
   "name": "@authrim/core",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Authrim SDK Core - Platform-agnostic authentication client",
   "type": "module",
   "exports": {

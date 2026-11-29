@@ -9,6 +9,9 @@ import type {
   FlowRuntimeSubmitRequest,
   FlowRuntimeSubmitResponse,
   StoredFlowRuntimeState,
+  FlowRuntimeBackRequest,
+  FlowRuntimeCancelRequest,
+  FlowRuntimeCancelResponse,
 } from './types.js';
 
 export interface FlowRuntimeClientOptions {
@@ -81,6 +84,33 @@ export class FlowRuntimeClient {
     );
   }
 
+  async back(
+    interactionId: string,
+    request: FlowRuntimeBackRequest,
+    options?: FlowRuntimeRequestOptions
+  ): Promise<FlowRuntimeSubmitResponse> {
+    return this.request(
+      `/api/v1/login/interactions/${encodeURIComponent(interactionId)}/back`,
+      request,
+      options
+    );
+  }
+
+  async cancel(
+    interactionId: string,
+    request: FlowRuntimeCancelRequest,
+    options?: FlowRuntimeRequestOptions
+  ): Promise<FlowRuntimeCancelResponse> {
+    return this.request(
+      `/api/v1/login/interactions/${encodeURIComponent(interactionId)}/cancel`,
+      request,
+      {
+        ...options,
+        headers: { ...options?.headers, 'X-Authrim-Relay': 'structured' },
+      }
+    );
+  }
+
   async persistState(
     flow: FlowRuntimeStartResponse,
     options: PersistFlowRuntimeStateOptions = {}
@@ -146,6 +176,7 @@ export class FlowRuntimeClient {
         timeout: options?.timeout,
       });
     } catch (error) {
+      if (error instanceof AuthrimError) throw error;
       throw new AuthrimError('network_error', 'Flow runtime request failed', {
         cause: error instanceof Error ? error : undefined,
       });
@@ -153,7 +184,23 @@ export class FlowRuntimeClient {
 
     if (!response.ok) {
       if (isFailureBody(response.data)) {
-        throw AuthrimError.fromOAuthError(response.data);
+        const error = AuthrimError.fromOAuthError({
+          ...response.data,
+          httpStatus: response.status,
+          publicCode:
+            typeof response.data.error_code === 'string' ? response.data.error_code : undefined,
+        });
+        throw new AuthrimError(error.code, error.message, {
+          errorUri: error.errorUri,
+          details: {
+            ...error.details,
+            field: response.data.field,
+            problem: response.data.problem,
+            category: response.data.category,
+            action: response.data.action,
+            interactionId: response.data.interaction_id,
+          },
+        });
       }
       throw new AuthrimError('invalid_request', 'Flow runtime request failed', {
         details: { status: response.status },

@@ -14,6 +14,7 @@ import { base64urlEncode } from '../utils/base64url.js';
  * Auth state stored in storage
  */
 export interface AuthState {
+  responseMode?: string;
   /** State parameter (CSRF protection) */
   state: string;
   /** Nonce parameter (replay attack prevention) */
@@ -66,6 +67,7 @@ export interface ReturnToOptions {
  * Options for generating auth state
  */
 export interface GenerateAuthStateOptions {
+  responseMode?: string;
   /** Redirect URI for this auth request */
   redirectUri: string;
   /** Code verifier for PKCE */
@@ -120,6 +122,10 @@ export const STORAGE_KEYS = {
   idToken: (issuerHash: string, clientIdHash: string): string =>
     `authrim:${issuerHash}:${clientIdHash}:id_token`,
 
+  /** Persistent revocation marker, available even on non-enumerable storage. */
+  authGeneration: (issuerHash: string, clientIdHash: string): string =>
+    `authrim:${issuerHash}:${clientIdHash}:auth_generation`,
+
   /**
    * Auth state prefix for cleanup
    */
@@ -131,6 +137,7 @@ export const STORAGE_KEYS = {
  * State Manager
  */
 export class StateManager {
+  private readonly consuming = new Set<string>();
   /** Default TTL: 10 minutes */
   private static readonly DEFAULT_TTL_SECONDS = 600;
 
@@ -150,7 +157,8 @@ export class StateManager {
     private readonly crypto: CryptoProvider,
     private readonly storage: AuthrimStorage,
     private readonly issuerHash: string,
-    private readonly clientIdHash: string
+    private readonly clientIdHash: string,
+    private readonly revocationStorage: AuthrimStorage = storage
   ) {}
 
   /**
@@ -186,6 +194,7 @@ export class StateManager {
     const authState: AuthState = {
       state,
       nonce,
+      responseMode: options.responseMode,
       codeVerifier: options.codeVerifier,
       redirectUri: options.redirectUri,
       scope: options.scope,
@@ -200,7 +209,8 @@ export class StateManager {
 
     // Store in storage
     const key = STORAGE_KEYS.authState(this.issuerHash, this.clientIdHash, state);
-    await this.storage.set(key, JSON.stringify(authState));
+    const storageGeneration = await this.authenticationGeneration();
+    await this.storage.set(key, JSON.stringify({ ...authState, storageGeneration }));
 
     return authState;
   }
@@ -305,6 +315,9 @@ export class StateManager {
    * @throws AuthrimError if state is invalid or expired
    */
   async validateAndConsumeState(state: string): Promise<AuthState> {
+    if (this.consuming.has(state))
+      throw new AuthrimError('invalid_state', 'State is already being consumed');
+    this.consuming.add(state);
     const key = STORAGE_KEYS.authState(this.issuerHash, this.clientIdHash, state);
 
     try {
@@ -314,12 +327,16 @@ export class StateManager {
         throw new AuthrimError('invalid_state', 'State not found or already used');
       }
 
-      let authState: AuthState;
+      let authState: AuthState & { storageGeneration?: string | null };
       try {
         authState = JSON.parse(stored);
       } catch {
         throw new AuthrimError('invalid_state', 'Malformed state data');
       }
+
+      const storageGeneration = await this.authenticationGeneration();
+      if ((authState.storageGeneration ?? null) !== storageGeneration)
+        throw new AuthrimError('invalid_state', 'Authorization was invalidated by logout');
 
       // Check expiration (no skew - strict)
       if (Date.now() > authState.expiresAt) {
@@ -332,7 +349,11 @@ export class StateManager {
       // This is critical for:
       // 1. Replay attack prevention
       // 2. GC of used/expired states
-      await this.storage.remove(key);
+      try {
+        await this.storage.remove(key);
+      } finally {
+        this.consuming.delete(state);
+      }
     }
   }
 
@@ -344,6 +365,61 @@ export class StateManager {
    *
    * Safe to call at startup or periodically.
    */
+  /** @internal Remove a cancelled authorization request even on non-enumerable storage. */
+  async discardState(state: string): Promise<void> {
+    await this.storage.remove(STORAGE_KEYS.authState(this.issuerHash, this.clientIdHash, state));
+  }
+
+  /** @internal Shared across clients using the same token store, including other browser tabs. */
+  authenticationGeneration(): Promise<string | null> {
+    return this.revocationStorage.get(
+      STORAGE_KEYS.authGeneration(this.issuerHash, this.clientIdHash)
+    );
+  }
+
+  async assertAuthenticationCurrent(generation: string | null): Promise<void> {
+    if (generation !== (await this.authenticationGeneration()))
+      throw new AuthrimError('invalid_state', 'Authentication was invalidated by logout');
+  }
+
+  /** Check on both sides of a write: logout may finish while asynchronous storage is writing. */
+  async guardTokenWrite<T>(
+    generation: string | null,
+    operation: () => Promise<T>,
+    rollback: () => Promise<unknown>,
+    lock = true
+  ): Promise<T> {
+    const run = async () => {
+      await this.assertAuthenticationCurrent(generation);
+      try {
+        const result = await operation();
+        await this.assertAuthenticationCurrent(generation);
+        return result;
+      } catch (error) {
+        await rollback();
+        throw error;
+      }
+    };
+    return lock && this.revocationStorage.withLock
+      ? this.revocationStorage.withLock(
+          STORAGE_KEYS.tokens(this.issuerHash, this.clientIdHash),
+          run
+        )
+      : run();
+  }
+
+  async clearAllStates(): Promise<void> {
+    const generation = base64urlEncode(await this.crypto.randomBytes(StateManager.ENTROPY_BYTES));
+    await this.revocationStorage.set(
+      STORAGE_KEYS.authGeneration(this.issuerHash, this.clientIdHash),
+      generation
+    );
+    if (!this.storage.getAll) return;
+    const prefix = STORAGE_KEYS.authStatePrefix(this.issuerHash, this.clientIdHash);
+    for (const key of Object.keys(await this.storage.getAll()))
+      if (key.startsWith(prefix)) await this.storage.remove(key);
+  }
+
   async cleanupExpiredStates(): Promise<void> {
     // Only works if storage supports getAll()
     if (!this.storage.getAll) {

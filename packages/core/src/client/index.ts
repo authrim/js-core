@@ -4,10 +4,19 @@
  * Main entry point for the Authrim SDK.
  */
 
+import { ProtocolHttpClient } from '../security/protocol-http.js';
+import { JARBuilder } from '../security/jar.js';
+import { JARMValidator } from '../security/jarm.js';
+import { AuthorizationClient } from '../authorization/client.js';
+import { normalizeAuthorizationClaims } from '../authorization/claims.js';
+import { decodeJwt } from '../utils/jwt.js';
+import type { HttpOptions, HttpResponse } from '../providers/http.js';
+import type { JARMResponseClaims } from '../types/jarm.js';
 import type { AuthrimClientConfig, ResolvedConfig } from './config.js';
 import type { OIDCDiscoveryDocument, UserInfo } from '../types/oidc.js';
 import type {
   TokenSet,
+  TokenEndpointResponse,
   TokenExchangeRequest,
   TokenExchangeResult,
   NativeSSOTokenExchangeRequest,
@@ -83,6 +92,8 @@ async function hashForKey(
 export class AuthrimClient {
   /** Resolved configuration */
   private readonly config: ResolvedConfig;
+  private readonly protocolHttp: ProtocolHttpClient;
+  private readonly resourceTokens = new Map<string, { subjectToken: string; tokens: TokenSet }>();
 
   /** Event emitter */
   private readonly events: EventEmitter;
@@ -160,26 +171,6 @@ export class AuthrimClient {
     return this.dpopManager;
   }
 
-  private async generateTokenRequestDPoPProof(
-    tokenEndpoint: string,
-    nonce?: string
-  ): Promise<string> {
-    const manager = this.getOrCreateDPoPManager();
-    if (!manager) {
-      throw new AuthrimError(
-        'dpop_key_generation_error',
-        'DPoP token request is enabled but the configured CryptoProvider does not support DPoP'
-      );
-    }
-    if (!manager.isInitialized()) {
-      await manager.initialize();
-    }
-    if (nonce) {
-      manager.handleNonceResponse(nonce);
-    }
-    return manager.generateProof('POST', tokenEndpoint, nonce ? { nonce } : undefined);
-  }
-
   private async clearDPoPLocalState(): Promise<void> {
     if (this.dpopManager) {
       await this.dpopManager.clear();
@@ -218,19 +209,34 @@ export class AuthrimClient {
 
     this.pkce = new PKCEHelper(this.config.crypto);
 
-    this.authCodeFlow = new AuthorizationCodeFlow(this.config.http, this.config.clientId);
+    this.protocolHttp = new ProtocolHttpClient(this.config.http, {
+      clientId: this.config.clientId,
+      credentials: this.config.clientAuthentication,
+      fapi: this.config.security !== 'standard',
+      verifyJwt: this.config.verifyJwt,
+      dpop: this.config.dpop.tokenRequests ? () => this.getOrCreateDPoPManager() : undefined,
+    });
+    this.authCodeFlow = new AuthorizationCodeFlow(
+      this.protocolHttp,
+      this.config.clientId,
+      this.config.verifyJwt
+    );
 
-    this.parClient = new PARClient(this.config.http, this.config.clientId);
+    this.parClient = new PARClient(this.protocolHttp, this.config.clientId);
 
-    this.deviceFlowClient = new DeviceFlowClient(this.config.http, this.config.clientId);
+    this.deviceFlowClient = new DeviceFlowClient(this.protocolHttp, this.config.clientId);
 
+    const protectedHttp = {
+      fetch: <T>(url: string, options?: HttpOptions) =>
+        this.requestWithToken<T>(url, options ?? {}),
+    };
     this.stepUpClient = new StepUpClient({
-      http: this.config.http,
+      http: protectedHttp,
       issuer: this.normalizedIssuer,
     });
 
     this.customerProfileClient = new CustomerProfileClient({
-      http: this.config.http,
+      http: protectedHttp,
       issuer: this.normalizedIssuer,
     });
   }
@@ -253,26 +259,32 @@ export class AuthrimClient {
     // Initialize state manager
     this.stateManager = new StateManager(
       this.config.crypto,
-      this.config.storage,
+      this.config.transactionStorage,
       this.issuerHash,
-      this.clientIdHash
+      this.clientIdHash,
+      this.config.storage
     );
 
     // Initialize token manager
     this.tokenManager = new TokenManager({
-      http: this.config.http,
+      http: this.protocolHttp,
       storage: this.config.storage,
       clientId: this.config.clientId,
       issuerHash: this.issuerHash,
       clientIdHash: this.clientIdHash,
       refreshSkewSeconds: this.config.refreshSkewSeconds,
       eventEmitter: this.events,
+      lifecycle: {
+        capture: () => this.stateManager.authenticationGeneration(),
+        guard: (generation, operation, rollback) =>
+          this.stateManager.guardTokenWrite(generation, operation, rollback, false),
+      },
     });
 
     // Initialize logout handler
     this.logoutHandler = new LogoutHandler({
       storage: this.config.storage,
-      http: this.config.http,
+      http: this.protocolHttp,
       clientId: this.config.clientId,
       issuerHash: this.issuerHash,
       clientIdHash: this.clientIdHash,
@@ -282,19 +294,28 @@ export class AuthrimClient {
 
     // Initialize token introspector
     this.tokenIntrospector = new TokenIntrospector({
-      http: this.config.http,
+      http: this.protocolHttp,
       clientId: this.config.clientId,
     });
 
     // Initialize token revoker
     this.tokenRevoker = new TokenRevoker({
-      http: this.config.http,
+      http: this.protocolHttp,
       clientId: this.config.clientId,
     });
 
     // Initialize token API client
     const tokenApiClient = new TokenApiClient({
-      http: this.config.http,
+      http: {
+        fetch: async <T>(url: string, options?: HttpOptions) => {
+          const discovery = await this.discover();
+          const tokens = await this.getResourceTokens(
+            discovery.userinfo_endpoint ?? this.normalizedIssuer,
+            this.normalizedIssuer
+          );
+          return this.protocolHttp.resource<T>(url, options ?? {}, tokens);
+        },
+      },
     });
 
     // Initialize session manager
@@ -327,7 +348,38 @@ export class AuthrimClient {
    * @returns Discovery document
    */
   async discover(): Promise<OIDCDiscoveryDocument> {
-    const discovery = await this.discoveryClient.discover(this.normalizedIssuer);
+    const discovered = await this.discoveryClient.discover(this.normalizedIssuer);
+    const discovery = { ...discovered };
+    const endpoints = this.config.endpoints;
+    if (endpoints?.authorization) discovery.authorization_endpoint = endpoints.authorization;
+    if (endpoints?.token) discovery.token_endpoint = endpoints.token;
+    if (endpoints?.userinfo) discovery.userinfo_endpoint = endpoints.userinfo;
+    if (endpoints?.revocation) discovery.revocation_endpoint = endpoints.revocation;
+    if (this.config.security !== 'standard') {
+      if (
+        discovery.issuer !== this.config.issuer ||
+        !discovery.pushed_authorization_request_endpoint ||
+        !discovery.token_endpoint_auth_methods_supported?.includes('private_key_jwt') ||
+        !discovery.code_challenge_methods_supported?.includes('S256') ||
+        !discovery.dpop_signing_alg_values_supported?.includes(this.config.dpop.algorithm) ||
+        discovery.authorization_response_iss_parameter_supported !== true
+      ) {
+        throw new AuthrimError(
+          'configuration_error',
+          'Discovery does not satisfy the selected FAPI profile'
+        );
+      }
+      for (const endpoint of [
+        discovery.authorization_endpoint,
+        discovery.token_endpoint,
+        discovery.pushed_authorization_request_endpoint,
+        discovery.jwks_uri,
+      ]) {
+        if (new URL(endpoint).protocol !== 'https:')
+          throw new AuthrimError('configuration_error', 'FAPI endpoints must use HTTPS');
+      }
+    }
+    this.protocolHttp.setDiscovery(discovery);
 
     // Update dependent components
     this.tokenManager.setDiscovery(discovery);
@@ -350,41 +402,211 @@ export class AuthrimClient {
    * @returns Authorization URL result
    */
   async buildAuthorizationUrl(
-    options: BuildAuthorizationUrlOptions
+    input: Partial<BuildAuthorizationUrlOptions> = {}
   ): Promise<AuthorizationUrlResult> {
+    const { par: _par, ...result } = await this.prepareAuthorization(input);
+    return result;
+  }
+
+  private async captureAuthentication() {
+    const generation = this.tokenManager.authenticationGeneration();
+    const sharedGeneration = await this.stateManager.authenticationGeneration();
+    return { generation, sharedGeneration };
+  }
+
+  private saveAuthentication(
+    tokens: TokenSet,
+    context: { generation: number; sharedGeneration: string | null }
+  ) {
+    return this.stateManager.guardTokenWrite(
+      context.sharedGeneration,
+      () => this.tokenManager.saveTokens(tokens, context.generation),
+      () => this.tokenManager.clearTokensIfCurrent(tokens.accessToken)
+    );
+  }
+
+  private async prepareAuthorization(
+    input: Partial<BuildAuthorizationUrlOptions>
+  ): Promise<AuthorizationUrlResult & { par?: PARResult }> {
     this.ensureInitialized();
-
+    const context = await this.captureAuthentication();
+    const options = this.resolveAuthorizationOptions(input);
     const discovery = await this.discover();
-
-    // Generate PKCE pair
+    const usePar =
+      this.config.security !== 'standard' ||
+      discovery.require_pushed_authorization_requests === true ||
+      options.usePar === true;
+    const useJar =
+      this.config.security === 'fapi2-message-signing' ||
+      discovery.require_signed_request_object === true ||
+      options.useJar === true;
+    if (usePar && !discovery.pushed_authorization_request_endpoint)
+      throw new AuthrimError('no_par_endpoint', 'The selected profile requires PAR');
+    if (useJar && !this.config.requestObject)
+      throw new AuthrimError('configuration_error', 'A requestObject signer is required');
+    if (
+      this.config.security !== 'standard' &&
+      (options.responseType === 'none' || new URL(options.redirectUri).protocol !== 'https:')
+    )
+      throw new AuthrimError(
+        'configuration_error',
+        'FAPI requires response_type=code and an HTTPS redirect URI'
+      );
+    if (useJar) {
+      const algorithm = this.config.requestObject!.algorithm ?? 'RS256';
+      const allowed = discovery.request_object_signing_alg_values_supported;
+      if (
+        (allowed && !allowed.includes(algorithm)) ||
+        (this.config.security === 'fapi2-message-signing' && !allowed)
+      )
+        throw new AuthrimError(
+          'configuration_error',
+          'The request-object algorithm is not supported by discovery'
+        );
+    }
+    const responseMode =
+      this.config.security === 'fapi2-message-signing' ||
+      (discovery.response_modes_supported?.includes('query.jwt') &&
+        !discovery.response_modes_supported.includes('query'))
+        ? 'query.jwt'
+        : options.responseMode;
+    if (
+      responseMode === 'query.jwt' &&
+      (!this.config.verifyJwt || !discovery.response_modes_supported?.includes('query.jwt'))
+    )
+      throw new AuthrimError('configuration_error', 'JARM requires a verifier and server support');
     const pkcePair = await this.pkce.generatePKCE();
-
-    // Determine scope (default: 'openid profile')
-    const scope = options.scope ?? 'openid profile';
-
-    // Generate auth state (including scope for validation during callback)
     const authState = await this.stateManager.generateAuthState({
       redirectUri: options.redirectUri,
       codeVerifier: pkcePair.codeVerifier,
-      scope,
+      scope: options.scope!,
       resource: options.resource,
       audience: options.audience,
       maxAge: options.maxAge,
+      responseMode,
       ttlSeconds: this.config.stateTtlSeconds,
     });
-
-    // Build URL
-    const result = this.authCodeFlow.buildAuthorizationUrl(discovery, authState, pkcePair, options);
-
-    // Emit event with operationId for tracking
+    const assertCurrent = async () => {
+      if (
+        context.generation !== this.tokenManager.authenticationGeneration() ||
+        context.sharedGeneration !== (await this.stateManager.authenticationGeneration())
+      ) {
+        await this.stateManager.discardState(authState.state);
+        throw new AuthrimError('invalid_state', 'Authorization request was invalidated');
+      }
+    };
+    await assertCurrent();
+    let dpopJkt: string | undefined;
+    if (this.config.dpop.tokenRequests) {
+      const manager = this.getOrCreateDPoPManager();
+      if (!manager)
+        throw new AuthrimError('dpop_key_generation_error', 'CryptoProvider does not support DPoP');
+      await manager.initialize();
+      dpopJkt = manager.getThumbprint() ?? undefined;
+    }
+    const request = useJar
+      ? await new JARBuilder(this.config.requestObject!).buildRequestObject({
+          clientId: this.config.clientId,
+          issuer: discovery.issuer,
+          redirectUri: options.redirectUri,
+          responseType: options.responseType,
+          scope: options.scope!,
+          state: authState.state,
+          nonce: authState.nonce,
+          codeChallenge: pkcePair.codeChallenge,
+          codeChallengeMethod: 'S256',
+          prompt: options.prompt,
+          loginHint: options.loginHint,
+          maxAge: options.maxAge,
+          acrValues: options.acrValues,
+          extraClaims: {
+            ...options.extraParams,
+            ...(options.resource && { resource: options.resource }),
+            ...(options.audience && { audience: options.audience }),
+            ...(responseMode && { response_mode: responseMode }),
+            ...(dpopJkt && { dpop_jkt: dpopJkt }),
+          },
+        })
+      : undefined;
+    let url: string;
+    let par: PARResult | undefined;
+    if (usePar) {
+      const result = await this.parClient.pushAuthorizationRequest(discovery, {
+        ...options,
+        state: authState.state,
+        nonce: authState.nonce,
+        codeChallenge: pkcePair.codeChallenge,
+        codeChallengeMethod: 'S256',
+        request,
+        responseMode,
+        dpopJkt,
+      });
+      par = result;
+      url = this.parClient.buildAuthorizationUrlWithPar(discovery, result.requestUri);
+    } else if (request) {
+      const target = new URL(discovery.authorization_endpoint);
+      target.searchParams.set('client_id', this.config.clientId);
+      target.searchParams.set('request', request);
+      url = target.toString();
+    } else {
+      const result = this.authCodeFlow.buildAuthorizationUrl(discovery, authState, pkcePair, {
+        ...options,
+        usePar: false,
+        useJar: false,
+      });
+      const target = new URL(result.url);
+      if (responseMode) target.searchParams.set('response_mode', responseMode);
+      if (dpopJkt) target.searchParams.set('dpop_jkt', dpopJkt);
+      url = target.toString();
+    }
+    await assertCurrent();
     this.events.emit('auth:redirecting', {
-      url: result.url,
+      url,
       timestamp: Date.now(),
       source: 'core',
       operationId: authState.operationId,
     });
+    return {
+      url,
+      par,
+      ...(options.exposeState && { state: authState.state, nonce: authState.nonce }),
+    };
+  }
 
-    return result;
+  private resolveAuthorizationOptions(
+    input: Partial<BuildAuthorizationUrlOptions>
+  ): BuildAuthorizationUrlOptions {
+    const redirectUri = input.redirectUri ?? this.config.redirectUri;
+    if (!redirectUri) throw new AuthrimError('configuration_error', 'redirectUri is required');
+    const reserved = new Set([
+      'request',
+      'request_uri',
+      'response_mode',
+      'dpop_jkt',
+      'client_id',
+      'redirect_uri',
+      'response_type',
+      'state',
+      'nonce',
+      'code_challenge',
+      'code_challenge_method',
+      'scope',
+      'resource',
+      'audience',
+    ]);
+    const extraParams = input.extraParams
+      ? Object.fromEntries(
+          Object.entries(input.extraParams).filter(([key]) => !reserved.has(key.toLowerCase()))
+        )
+      : undefined;
+    return {
+      ...input,
+      extraParams,
+      redirectUri,
+      scope: input.scope ?? this.config.scopes.join(' '),
+      resource: input.resource ?? this.config.resource,
+      audience: input.audience ?? this.config.audience,
+    };
   }
 
   /**
@@ -396,14 +618,82 @@ export class AuthrimClient {
    * @param callbackUrl - Callback URL or query string
    * @returns Token set
    */
-  async handleCallback(callbackUrl: string): Promise<TokenSet> {
+  async handleCallback(callbackUrl: string, expectedState?: string): Promise<TokenSet> {
     this.ensureInitialized();
+    const context = await this.captureAuthentication();
 
-    // Parse callback
-    const { code, state } = this.authCodeFlow.parseCallback(callbackUrl);
+    const discovery = await this.discover();
+    const params = callbackUrl.includes('?')
+      ? new URL(callbackUrl, 'https://callback.invalid').searchParams
+      : new URLSearchParams(callbackUrl);
+    for (const key of ['code', 'state', 'iss', 'error', 'response'])
+      if (params.getAll(key).length > 1)
+        throw new AuthrimError('invalid_callback', `Duplicate callback parameter: ${key}`);
+    const responseJwt = params.get('response');
+    if (expectedState && !responseJwt && params.get('state') !== expectedState)
+      throw new AuthrimError('state_mismatch', 'Callback belongs to a different attempt');
+    let parsed: { code: string; state: string };
+    if (responseJwt) {
+      if (!this.config.verifyJwt)
+        throw new AuthrimError('configuration_error', 'JARM requires a JWT verifier');
+      const claims = await this.config.verifyJwt(
+        responseJwt,
+        discovery,
+        discovery.authorization_signing_alg_values_supported ?? []
+      );
+      if (expectedState && claims.state !== expectedState)
+        throw new AuthrimError('state_mismatch', 'Signed callback belongs to a different attempt');
+      try {
+        parsed = await new JARMValidator({
+          verifyJwt: async () => claims as unknown as JARMResponseClaims,
+        }).validateResponse(discovery, responseJwt, {
+          expectedState: typeof claims.state === 'string' ? claims.state : '',
+          clientId: this.config.clientId,
+        });
+      } catch (error) {
+        if (
+          error instanceof AuthrimError &&
+          error.code === 'oauth_error' &&
+          typeof claims.state === 'string'
+        )
+          await this.stateManager.validateAndConsumeState(claims.state);
+        throw error;
+      }
+    } else {
+      if (this.config.security === 'fapi2-message-signing')
+        throw new AuthrimError(
+          'jarm_validation_error',
+          'A signed authorization response is required'
+        );
+      if (
+        (discovery.authorization_response_iss_parameter_supported ||
+          this.config.security !== 'standard') &&
+        params.get('iss') !== discovery.issuer
+      )
+        throw new AuthrimError(
+          'invalid_issuer',
+          'Authorization response issuer does not match discovery'
+        );
+      if (params.has('error') && !params.get('state'))
+        throw new AuthrimError('missing_state', 'Authorization error did not include state');
+      if (params.has('error') && params.get('state'))
+        await this.stateManager.validateAndConsumeState(params.get('state')!);
+      parsed = this.authCodeFlow.parseCallback(callbackUrl);
+    }
+    const { code, state } = parsed;
+    if (expectedState && state !== expectedState)
+      throw new AuthrimError(
+        'state_mismatch',
+        'Callback belongs to a different authorization attempt'
+      );
 
     // Validate and consume state (always deletes) - do this first to get operationId
     const authState = await this.stateManager.validateAndConsumeState(state);
+    if (authState.responseMode === 'query.jwt' && !responseJwt)
+      throw new AuthrimError(
+        'jarm_validation_error',
+        'Signed response required for this transaction'
+      );
     const operationId = authState.operationId;
 
     // Emit callback received event with operationId
@@ -425,10 +715,6 @@ export class AuthrimClient {
 
     try {
       // Get discovery
-      const discovery = await this.discover();
-      const dpopProof = this.config.dpop.tokenRequests
-        ? await this.generateTokenRequestDPoPProof(discovery.token_endpoint)
-        : undefined;
 
       // Exchange code for tokens
       const tokens = await this.authCodeFlow.exchangeCode(discovery, {
@@ -441,14 +727,10 @@ export class AuthrimClient {
         resource: authState.resource,
         audience: authState.audience,
         maxAge: authState.maxAge,
-        dpopProof,
-        dpopProofFactory: this.config.dpop.tokenRequests
-          ? (nonce) => this.generateTokenRequestDPoPProof(discovery.token_endpoint, nonce)
-          : undefined,
       });
 
       // Save tokens
-      await this.tokenManager.saveTokens(tokens);
+      await this.saveAuthentication(tokens, context);
 
       // Emit callback complete event
       this.events.emit('auth:callback:complete', {
@@ -490,39 +772,9 @@ export class AuthrimClient {
        * @param options - Authorization options
        * @returns PAR result with request_uri and expiration
        */
-      push: async (options: BuildAuthorizationUrlOptions): Promise<PARResult> => {
-        this.ensureInitialized();
-        const discovery = await this.discover();
-
-        // Generate PKCE and state
-        const pkcePair = await this.pkce.generatePKCE();
-        const scope = options.scope ?? 'openid profile';
-        const authState = await this.stateManager.generateAuthState({
-          redirectUri: options.redirectUri,
-          codeVerifier: pkcePair.codeVerifier,
-          scope,
-          resource: options.resource,
-          audience: options.audience,
-          maxAge: options.maxAge,
-          ttlSeconds: this.config.stateTtlSeconds,
-        });
-
-        // Push to PAR endpoint
-        return this.parClient.pushAuthorizationRequest(discovery, {
-          redirectUri: options.redirectUri,
-          scope,
-          state: authState.state,
-          nonce: authState.nonce,
-          codeChallenge: pkcePair.codeChallenge,
-          codeChallengeMethod: 'S256',
-          prompt: options.prompt,
-          loginHint: options.loginHint,
-          maxAge: options.maxAge,
-          acrValues: options.acrValues,
-          resource: options.resource,
-          audience: options.audience,
-          extraParams: options.extraParams,
-        });
+      push: async (input: Partial<BuildAuthorizationUrlOptions> = {}): Promise<PARResult> => {
+        const result = await this.prepareAuthorization({ ...input, usePar: true });
+        return result.par!;
       },
 
       /**
@@ -604,11 +856,12 @@ export class AuthrimClient {
         state: DeviceFlowState,
         options?: { signal?: AbortSignal }
       ): Promise<TokenSet> => {
+        const context = await this.captureAuthentication();
         const discovery = await this.discover();
         const tokens = await this.deviceFlowClient.pollUntilComplete(discovery, state, options);
 
         // Save tokens
-        await this.tokenManager.saveTokens(tokens);
+        await this.saveAuthentication(tokens, context);
 
         return tokens;
       },
@@ -725,7 +978,11 @@ export class AuthrimClient {
       generateProof: (
         method: string,
         uri: string,
-        options?: { accessTokenHash?: string; nonce?: string }
+        options?: {
+          accessTokenHash?: string;
+          nonce?: string;
+          nonceScope?: 'authorization_server' | 'resource_server';
+        }
       ) => manager.generateProof(method, uri, options),
 
       /**
@@ -733,7 +990,11 @@ export class AuthrimClient {
        *
        * @param nonce - Server-provided nonce
        */
-      handleNonceResponse: (nonce: string) => manager.handleNonceResponse(nonce),
+      handleNonceResponse: (
+        nonce: string,
+        uri?: string,
+        scope?: 'authorization_server' | 'resource_server'
+      ) => manager.handleNonceResponse(nonce, uri, scope),
 
       /**
        * Calculate access token hash for ath claim
@@ -787,7 +1048,52 @@ export class AuthrimClient {
       /**
        * Get access token (refreshes if needed)
        */
-      getAccessToken: () => this.tokenManager.getAccessToken(),
+      getAccessToken: async () => {
+        await this.discover();
+        return this.tokenManager.getAccessToken();
+      },
+      /** @internal Platform auth exchanges capture before sending a token-producing request. */
+      captureAuthentication: () => this.captureAuthentication(),
+      setTokens: (
+        tokens: TokenSet,
+        context?: { generation: number; sharedGeneration: string | null }
+      ) => {
+        if (this.config.dpop.tokenRequests && tokens.tokenType !== 'DPoP')
+          throw new AuthrimError('token_binding_failed', 'DPoP-bound token required');
+        return context
+          ? this.saveAuthentication(tokens, context)
+          : this.tokenManager.saveTokens(tokens);
+      },
+      /** @internal Shared token endpoint for platform Direct Auth adapters. */
+      request: async (
+        parameters: URLSearchParams
+      ): Promise<HttpResponse<TokenEndpointResponse>> => {
+        const discovery = await this.discover();
+        return this.protocolHttp.fetch<TokenEndpointResponse>(discovery.token_endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: parameters.toString(),
+        });
+      },
+      /** @internal Prevent pending callbacks from installing credentials during logout. */
+      invalidatePending: () => {
+        this.tokenManager.invalidatePendingAuthentication();
+        return this.stateManager.clearAllStates();
+      },
+      clear: () => {
+        this.resourceTokens.clear();
+        return this.tokenManager.clearTokens();
+      },
+      /** @internal Atomic invalidation for an API response tied to one access token. */
+      clearIfCurrent: async (accessToken: string) => {
+        const cleared = await this.tokenManager.clearTokensIfCurrent(accessToken);
+        if (cleared) this.resourceTokens.clear();
+        return cleared;
+      },
+      refresh: async () => {
+        await this.discover();
+        return this.tokenManager.refresh();
+      },
 
       /**
        * Get current tokens
@@ -883,7 +1189,10 @@ export class AuthrimClient {
       /**
        * Check session with authorization server
        */
-      check: () => this.sessionManager.checkSession(),
+      check: async () => {
+        await this.discover();
+        return this.sessionManager.checkSession();
+      },
     };
   }
 
@@ -904,7 +1213,153 @@ export class AuthrimClient {
    */
   async getUser(): Promise<UserInfo> {
     this.ensureInitialized();
+    await this.discover();
     return this.sessionManager.getUser();
+  }
+
+  /** @internal Shared protected transport, preserving explicit delegated/elevation tokens. */
+  async requestWithToken<T>(url: string, options: HttpOptions): Promise<HttpResponse<T>> {
+    this.assertRequestOrigin(url);
+    const authorization = Object.entries(options.headers ?? {}).find(
+      ([key]) => key.toLowerCase() === 'authorization'
+    )?.[1];
+    const token = authorization?.replace(/^(Bearer|DPoP)\s+/i, '');
+    if (token) {
+      const current = await this.tokenManager.getTokens();
+      let tokenType: 'Bearer' | 'DPoP' = this.config.dpop.tokenRequests ? 'DPoP' : 'Bearer';
+      if (current?.accessToken === token) tokenType = current.tokenType;
+      else {
+        try {
+          if (decodeJwt(token).payload.cnf) tokenType = 'DPoP';
+        } catch {
+          /* Opaque tokens use the configured transport. */
+        }
+      }
+      return this.protocolHttp.resource<T>(url, options, { accessToken: token, tokenType });
+    }
+    if (await this.tokenManager.getTokens()) return this.request<T>(url, options);
+    return this.config.http.fetch<T>(url, options);
+  }
+
+  /** @internal Browser handoff uses proof of possession without an access token. */
+  async requestHandoff<T>(url: string, options: HttpOptions): Promise<HttpResponse<T>> {
+    const target = new URL(url);
+    const expected = new URL(`${this.normalizedIssuer}/handoff/verify`);
+    if (
+      target.origin !== expected.origin ||
+      target.pathname !== expected.pathname ||
+      options.method !== 'POST'
+    )
+      throw new AuthrimError('origin_not_allowed', 'Invalid handoff endpoint');
+    return this.protocolHttp.proof<T>(url, options);
+  }
+
+  /** Authenticated requests are limited to the issuer and configured API origins. */
+  async request<T>(url: string, options: HttpOptions = {}): Promise<HttpResponse<T>> {
+    await this.discover();
+    this.assertRequestOrigin(url);
+    const tokens = await this.getRequestTokens(url);
+    return this.protocolHttp.resource<T>(url, options, tokens);
+  }
+
+  /** @internal Select a configured API token for native platform fetch implementations. */
+  async getRequestTokens(url: string): Promise<TokenSet> {
+    this.assertRequestOrigin(url);
+    const resources = this.config.resource ? [this.config.resource].flat() : [];
+    const resource = resources.find((value) => {
+      try {
+        return new URL(value).origin === new URL(url).origin;
+      } catch {
+        return false;
+      }
+    });
+    return this.getResourceTokens(resource);
+  }
+
+  private async getResourceTokens(
+    resource?: string,
+    alternateAudience?: string
+  ): Promise<TokenSet> {
+    await this.discover();
+    await this.tokenManager.getAccessToken();
+    const current = await this.tokenManager.getTokens();
+    if (!current) throw new AuthrimError('no_tokens', 'No authenticated session');
+    if (!resource) return current;
+    let audience: unknown;
+    try {
+      audience = decodeJwt(current.accessToken).payload.aud;
+    } catch {
+      return current;
+    }
+    if (
+      [audience]
+        .flat()
+        .some((value) => value === resource || (alternateAudience && value === alternateAudience))
+    )
+      return current;
+    const cached = this.resourceTokens.get(resource);
+    if (
+      cached?.subjectToken === current.accessToken &&
+      cached.tokens.expiresAt > Date.now() / 1000 + this.config.refreshSkewSeconds
+    )
+      return cached.tokens;
+    const context = await this.captureAuthentication();
+    const result = await this.tokenManager.exchangeToken({
+      subjectToken: current.accessToken,
+      resource,
+    });
+    if (context.generation !== this.tokenManager.authenticationGeneration())
+      throw new AuthrimError('invalid_state', 'Resource exchange was invalidated by logout');
+    await this.stateManager.assertAuthenticationCurrent(context.sharedGeneration);
+    this.resourceTokens.set(resource, { subjectToken: current.accessToken, tokens: result.tokens });
+    return result.tokens;
+  }
+
+  private assertRequestOrigin(url: string): void {
+    const resources = this.config.resource ? [this.config.resource].flat() : [];
+    const origins = [this.config.issuer, ...resources, ...this.config.allowedOrigins].flatMap(
+      (value) => {
+        try {
+          const parsed = new URL(value);
+          return ['http:', 'https:'].includes(parsed.protocol) ? [parsed.origin] : [];
+        } catch {
+          return [];
+        }
+      }
+    );
+    if (!origins.includes(new URL(url).origin))
+      throw new AuthrimError(
+        'origin_not_allowed',
+        'Configure the API resource or allowedOrigins before sending credentials'
+      );
+  }
+
+  get authorization() {
+    const http = {
+      fetch: async <T>(url: string, options?: HttpOptions) => {
+        const tokens = await this.getResourceTokens(this.config.checkResource);
+        // Check is a read-only operation even though its wire method is POST.
+        return this.protocolHttp.resource<T>(url, options ?? {}, tokens, true);
+      },
+    };
+    const client = new AuthorizationClient(http, `${this.normalizedIssuer}/api/check`);
+    return {
+      get: async () => {
+        const tokens = await this.tokenManager.getTokens();
+        if (!tokens) return null;
+        try {
+          return normalizeAuthorizationClaims(
+            decodeJwt(tokens.accessToken).payload,
+            'access_token'
+          );
+        } catch (error) {
+          if (error instanceof AuthrimError) throw error;
+          return null;
+        }
+      },
+      check: client.check.bind(client),
+      checkBatch: client.checkBatch.bind(client),
+    };
   }
 
   // ============================================================
@@ -921,17 +1376,24 @@ export class AuthrimClient {
    */
   async logout(options?: LogoutOptions): Promise<LogoutResult> {
     this.ensureInitialized();
-
-    let discovery: OIDCDiscoveryDocument | null = null;
+    this.tokenManager.invalidatePendingAuthentication();
     try {
-      discovery = await this.discover();
-    } catch {
-      // Discovery failure is OK for logout - we can still do local logout
+      await this.stateManager.clearAllStates();
+      let discovery: OIDCDiscoveryDocument | null = null;
+      try {
+        discovery = await this.discover();
+      } catch {
+        /* Local logout still applies. */
+      }
+      return await this.logoutHandler.logout(discovery, options);
+    } finally {
+      try {
+        await this.tokenManager.clearTokens();
+      } finally {
+        this.resourceTokens.clear();
+        await this.clearDPoPLocalState();
+      }
     }
-
-    const result = await this.logoutHandler.logout(discovery, options);
-    await this.clearDPoPLocalState();
-    return result;
   }
 
   // ============================================================

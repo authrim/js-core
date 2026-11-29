@@ -122,6 +122,7 @@ export interface DPoPProofClaims {
  * Options for generating a DPoP proof
  */
 export interface DPoPProofOptions {
+  nonceScope?: 'authorization_server' | 'resource_server';
   /** Hash of the access token (base64url(SHA-256(access_token))) */
   accessTokenHash?: string;
   /** Server-provided nonce */
