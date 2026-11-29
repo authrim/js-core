@@ -124,6 +124,7 @@ export class TokenApiClient {
         },
       });
     } catch (error) {
+      if (error instanceof AuthrimError) throw error;
       throw new AuthrimError('network_error', 'Failed to fetch user info', {
         cause: error instanceof Error ? error : undefined,
       });

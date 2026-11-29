@@ -25,12 +25,12 @@ export type AuthrimErrorSeverity = 'fatal' | 'error' | 'warning';
  * Separated from severity for clearer decision making.
  */
 export type AuthrimErrorRemediation =
-  | 'retry'              // Retry the same operation
-  | 'reauthenticate'     // Re-authentication required
-  | 'switch_flow'        // Switch to different flow (e.g., popup → redirect)
-  | 'update_client'      // SDK / client upgrade required
-  | 'contact_support'    // Contact support
-  | 'none';              // No action needed (informational)
+  | 'retry' // Retry the same operation
+  | 'reauthenticate' // Re-authentication required
+  | 'switch_flow' // Switch to different flow (e.g., popup → redirect)
+  | 'update_client' // SDK / client upgrade required
+  | 'contact_support' // Contact support
+  | 'none'; // No action needed (informational)
 
 /**
  * Error metadata for recovery information
@@ -307,6 +307,9 @@ export class AuthrimError extends Error {
     error_details?: Phase1ErrorDetails;
     status?: StepUpStatusObject;
     input_state?: StepUpInputState;
+    httpStatus?: number;
+    publicCode?: string;
+    retryAfterMs?: number;
   }): AuthrimError {
     const oauthCodes = [
       'invalid_request',
@@ -331,6 +334,9 @@ export class AuthrimError extends Error {
       errorUri: error.error_uri,
       details: {
         originalError: error.error,
+        httpStatus: error.httpStatus,
+        serverCode: error.publicCode,
+        retryAfterMs: error.retryAfterMs,
         ...(error.error_details ? { errorDetails: error.error_details } : {}),
         ...(error.status ? { status: error.status } : {}),
         ...(error.input_state ? { inputState: error.input_state } : {}),
@@ -1236,33 +1242,42 @@ export function isRetryableError(error: AuthrimError): boolean {
  * Minimal interface required by emitClassifiedError
  */
 export interface ErrorEventEmitter {
-  emit(event: 'error', payload: {
-    error: AuthrimError;
-    severity: 'recoverable' | 'fatal';
-    remediation: AuthrimErrorRemediation;
-    context: string;
-    timestamp: number;
-    source: 'core' | 'web';
-    operationId?: string;
-  }): void;
-  emit(event: 'error:recoverable', payload: {
-    error: AuthrimError;
-    severity: 'recoverable';
-    remediation: AuthrimErrorRemediation;
-    context: string;
-    timestamp: number;
-    source: 'core' | 'web';
-    operationId?: string;
-  }): void;
-  emit(event: 'error:fatal', payload: {
-    error: AuthrimError;
-    severity: 'fatal';
-    remediation: AuthrimErrorRemediation;
-    context: string;
-    timestamp: number;
-    source: 'core' | 'web';
-    operationId?: string;
-  }): void;
+  emit(
+    event: 'error',
+    payload: {
+      error: AuthrimError;
+      severity: 'recoverable' | 'fatal';
+      remediation: AuthrimErrorRemediation;
+      context: string;
+      timestamp: number;
+      source: 'core' | 'web';
+      operationId?: string;
+    }
+  ): void;
+  emit(
+    event: 'error:recoverable',
+    payload: {
+      error: AuthrimError;
+      severity: 'recoverable';
+      remediation: AuthrimErrorRemediation;
+      context: string;
+      timestamp: number;
+      source: 'core' | 'web';
+      operationId?: string;
+    }
+  ): void;
+  emit(
+    event: 'error:fatal',
+    payload: {
+      error: AuthrimError;
+      severity: 'fatal';
+      remediation: AuthrimErrorRemediation;
+      context: string;
+      timestamp: number;
+      source: 'core' | 'web';
+      operationId?: string;
+    }
+  ): void;
 }
 
 /**

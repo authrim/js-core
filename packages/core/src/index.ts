@@ -518,6 +518,9 @@ export {
 // Flow Runtime
 export {
   FlowRuntimeClient,
+  FlowRuntimeSession,
+  type FlowRuntimeView,
+  type FlowAuthenticationContext,
   getExternalProviderHandleAliases,
   isRuntimeAuthStep,
   normalizeRuntimeOutputHandle,
@@ -530,6 +533,9 @@ export {
 } from './flow-runtime/index.js';
 export type {
   FlowRuntimeComponent,
+  FlowRuntimeInput,
+  FlowRuntimeScreen,
+  FlowRuntimeScreenField,
   FlowRuntimeConsentPolicyContent,
   FlowRuntimeConsentPolicyItem,
   FlowRuntimeConsentPolicyOption,
@@ -542,7 +548,26 @@ export type {
   FlowRuntimeStep,
   FlowRuntimeSubmitRequest,
   FlowRuntimeSubmitResponse,
+  FlowRuntimeBackRequest,
+  FlowRuntimeCancelRequest,
+  FlowRuntimeCancelResponse,
   RuntimeAuthMethod,
   RuntimeExternalProviderLike,
   StoredFlowRuntimeState,
 } from './flow-runtime/index.js';
+
+// Authorization: shared RBAC/ABAC/ReBAC contracts and disclosure-preserving snapshots.
+export { AuthorizationClient, validatePermission } from './authorization/client.js';
+export { normalizeAuthorizationClaims } from './authorization/claims.js';
+export type {
+  AuthorizationClaims,
+  AuthorizationSnapshot,
+  AuthorizationSource,
+  PermissionInput,
+  AuthorizationDecision,
+  AuthorizationBatchResult,
+  ServerAuthorizationCheck,
+} from './authorization/types.js';
+export type { SecurityProfile, JwtVerifier } from './client/config.js';
+
+export { tokenResponseToTokenSet } from './token/response.js';

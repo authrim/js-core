@@ -6,6 +6,11 @@ export {
   type PersistFlowRuntimeStateOptions,
 } from './client.js';
 export {
+  FlowRuntimeSession,
+  type FlowRuntimeView,
+  type FlowAuthenticationContext,
+} from './session.js';
+export {
   getExternalProviderHandleAliases,
   isRuntimeAuthStep,
   normalizeRuntimeOutputHandle,
@@ -14,6 +19,9 @@ export {
 } from './runtime-handles.js';
 export type {
   FlowRuntimeComponent,
+  FlowRuntimeInput,
+  FlowRuntimeScreen,
+  FlowRuntimeScreenField,
   FlowRuntimeConsentPolicyContent,
   FlowRuntimeConsentPolicyItem,
   FlowRuntimeConsentPolicyOption,
@@ -26,6 +34,9 @@ export type {
   FlowRuntimeStep,
   FlowRuntimeSubmitRequest,
   FlowRuntimeSubmitResponse,
+  FlowRuntimeBackRequest,
+  FlowRuntimeCancelRequest,
+  FlowRuntimeCancelResponse,
   RuntimeAuthMethod,
   RuntimeExternalProviderLike,
   StoredFlowRuntimeState,

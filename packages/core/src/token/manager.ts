@@ -5,6 +5,7 @@
  * Implements in-flight request coalescing for concurrent refresh requests.
  */
 
+import { tokenResponseToTokenSet } from './response.js';
 import type { HttpClient } from '../providers/http.js';
 import type { AuthrimStorage } from '../providers/storage.js';
 import type { OIDCDiscoveryDocument } from '../types/oidc.js';
@@ -39,10 +40,26 @@ export interface TokenManagerOptions {
   refreshSkewSeconds?: number;
   /** Event emitter for token events */
   eventEmitter?: EventEmitter;
+  /** @internal Shared logout checks around refresh persistence; its storage lock is already held. */
+  lifecycle?: {
+    capture(): Promise<string | null>;
+    guard<T>(
+      generation: string | null,
+      operation: () => Promise<T>,
+      rollback: () => Promise<unknown>
+    ): Promise<T>;
+  };
   /** Token expiring warning threshold in seconds (default: 300 = 5 minutes) */
   expiringThresholdSeconds?: number;
   /** Jitter for expiring event in milliseconds (default: 30000 = ±30 seconds) */
   expiringJitterMs?: number;
+}
+
+/** The same credential revision is used for every attempt of one refresh. */
+interface RefreshContext {
+  generation: number;
+  sharedGeneration: string | null | undefined;
+  refreshToken: string;
 }
 
 /**
@@ -63,6 +80,26 @@ export class TokenManager {
   private readonly expiringJitterMs: number;
 
   /** In-flight refresh promise for request coalescing */
+  private sessionGeneration = 0;
+  private authenticationEpoch = 0;
+  private readonly lifecycle?: TokenManagerOptions['lifecycle'];
+  private mutation: Promise<unknown> = Promise.resolve();
+
+  /** @internal Invalidate pending authentication without discarding the token needed for logout. */
+  invalidatePendingAuthentication(): void {
+    this.sessionGeneration++;
+    this.authenticationEpoch++;
+  }
+  /** @internal Captures the session an asynchronous token-producing operation belongs to. */
+  authenticationGeneration(): number {
+    return this.authenticationEpoch;
+  }
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.mutation.then(operation, operation);
+    this.mutation = task;
+    return task;
+  }
+
   private refreshPromise: Promise<TokenSet> | null = null;
 
   /** Discovery document (set externally) */
@@ -87,6 +124,7 @@ export class TokenManager {
   private static readonly DEFAULT_EXPIRING_JITTER_MS = 30000;
 
   constructor(options: TokenManagerOptions) {
+    this.lifecycle = options.lifecycle;
     this.http = options.http;
     this.storage = options.storage;
     this.clientId = options.clientId;
@@ -133,7 +171,16 @@ export class TokenManager {
     }
 
     try {
-      return JSON.parse(stored) as TokenSet;
+      const tokens = JSON.parse(stored) as TokenSet;
+      if (
+        !tokens ||
+        typeof tokens.accessToken !== 'string' ||
+        !tokens.accessToken ||
+        !['Bearer', 'DPoP'].includes(tokens.tokenType) ||
+        !Number.isFinite(tokens.expiresAt)
+      )
+        throw new Error('Invalid stored tokens');
+      return tokens;
     } catch {
       // Corrupted data - clear and return null
       await this.clearTokens();
@@ -146,16 +193,32 @@ export class TokenManager {
    *
    * @param tokens - Token set to save
    */
-  async saveTokens(tokens: TokenSet): Promise<void> {
-    await this.storage.set(this.tokenKey, JSON.stringify(tokens));
-
-    // Also save ID token separately for logout
-    if (tokens.idToken) {
-      await this.storage.set(this.idTokenKey, tokens.idToken);
-    }
-
-    // Schedule expiring event
-    this.scheduleExpiringEvent(tokens.expiresAt);
+  async saveTokens(
+    tokens: TokenSet,
+    expectedGeneration?: number,
+    refreshGeneration?: number
+  ): Promise<void> {
+    if (
+      !tokens.accessToken ||
+      !['Bearer', 'DPoP'].includes(tokens.tokenType) ||
+      !Number.isFinite(tokens.expiresAt)
+    )
+      throw new AuthrimError('invalid_response', 'Invalid token set');
+    return this.mutate(async () => {
+      if (expectedGeneration !== undefined && expectedGeneration !== this.authenticationEpoch)
+        throw new AuthrimError('invalid_state', 'Authentication was invalidated');
+      if (refreshGeneration !== undefined && refreshGeneration !== this.sessionGeneration)
+        throw new AuthrimError('no_tokens', 'Session changed during refresh');
+      this.sessionGeneration++;
+      if (refreshGeneration === undefined) this.authenticationEpoch++;
+      await this.storage.set(this.tokenKey, JSON.stringify(tokens));
+      if (tokens.idToken) await this.storage.set(this.idTokenKey, tokens.idToken);
+      if (expectedGeneration !== undefined && this.authenticationEpoch !== expectedGeneration + 1)
+        throw new AuthrimError('invalid_state', 'Authentication was invalidated during storage');
+      if (refreshGeneration !== undefined && this.sessionGeneration !== refreshGeneration + 1)
+        throw new AuthrimError('no_tokens', 'Session changed during refresh');
+      this.scheduleExpiringEvent(tokens.expiresAt);
+    });
   }
 
   /**
@@ -233,8 +296,38 @@ export class TokenManager {
    * Clear all tokens from storage
    */
   async clearTokens(): Promise<void> {
-    await this.storage.remove(this.tokenKey);
-    await this.storage.remove(this.idTokenKey);
+    this.invalidatePendingAuthentication();
+    await this.mutate(async () => {
+      await this.storage.remove(this.tokenKey);
+      await this.storage.remove(this.idTokenKey);
+    });
+  }
+
+  /** @internal A failed request may clear only the credentials it actually observed. */
+  clearTokensIfCurrent(accessToken: string, preserveAuthentication = false): Promise<boolean> {
+    return this.mutate(async () => {
+      const stored = await this.storage.get(this.tokenKey);
+      if (!stored) return false;
+      let current: unknown;
+      try {
+        current = JSON.parse(stored);
+      } catch {
+        return false;
+      }
+      if (
+        !current ||
+        typeof current !== 'object' ||
+        !('accessToken' in current) ||
+        current.accessToken !== accessToken
+      )
+        return false;
+      // Expiring the previous account must not cancel a new login already in progress.
+      if (preserveAuthentication) this.sessionGeneration++;
+      else this.invalidatePendingAuthentication();
+      await this.storage.remove(this.tokenKey);
+      await this.storage.remove(this.idTokenKey);
+      return true;
+    });
   }
 
   /**
@@ -257,6 +350,7 @@ export class TokenManager {
     // Check if token needs refresh (with skew)
     if (this.shouldRefresh(tokens)) {
       if (!tokens.refreshToken) {
+        if (tokens.expiresAt > Date.now() / 1000) return tokens.accessToken;
         throw new AuthrimError(
           'token_expired',
           'Access token expired and no refresh token available'
@@ -310,7 +404,7 @@ export class TokenManager {
     }
 
     // Start new refresh operation
-    this.refreshPromise = this.doRefreshWithRetry(refreshToken, reason);
+    this.refreshPromise = this.refreshUnderStorageLock(refreshToken, reason);
 
     try {
       const tokens = await this.refreshPromise;
@@ -338,7 +432,7 @@ export class TokenManager {
       return this.refreshPromise;
     }
 
-    this.refreshPromise = this.doRefreshWithRetry(tokens.refreshToken, 'manual');
+    this.refreshPromise = this.refreshUnderStorageLock(tokens.refreshToken, 'manual');
 
     try {
       return await this.refreshPromise;
@@ -355,11 +449,33 @@ export class TokenManager {
    * @param attempt - Current retry attempt (0-indexed)
    * @returns New token set
    */
+  private async refreshUnderStorageLock(
+    refreshToken: string,
+    reason: 'expiring' | 'manual' | 'on_demand' | 'background'
+  ): Promise<TokenSet> {
+    if (!this.storage.withLock) return this.doRefreshWithRetry(refreshToken, reason);
+    const starting = await this.getTokens();
+    return this.storage.withLock(this.tokenKey, async () => {
+      const current = await this.getTokens();
+      if (!current?.refreshToken)
+        throw new AuthrimError('no_tokens', 'Session ended while waiting for refresh');
+      if (current.accessToken !== starting?.accessToken || current.refreshToken !== refreshToken)
+        return current;
+      return this.doRefreshWithRetry(current.refreshToken, reason);
+    });
+  }
+
   private async doRefreshWithRetry(
     refreshToken: string,
     reason: 'expiring' | 'manual' | 'on_demand' | 'background' = 'on_demand',
-    attempt = 0
+    attempt = 0,
+    context?: RefreshContext
   ): Promise<TokenSet> {
+    context ??= {
+      generation: this.sessionGeneration,
+      sharedGeneration: await this.lifecycle?.capture(),
+      refreshToken,
+    };
     const maxRetries = 1;
     const timestamp = Date.now();
 
@@ -374,15 +490,17 @@ export class TokenManager {
     }
 
     try {
-      return await this.doRefresh(refreshToken);
+      return await this.doRefresh(refreshToken, context);
     } catch (error) {
-      const authrimError = error instanceof AuthrimError
-        ? error
-        : new AuthrimError('refresh_error', 'Token refresh failed', {
-            cause: error instanceof Error ? error : undefined,
-          });
+      const authrimError =
+        error instanceof AuthrimError
+          ? error
+          : new AuthrimError('refresh_error', 'Token refresh failed', {
+              cause: error instanceof Error ? error : undefined,
+            });
 
-      const willRetry = attempt < maxRetries && isRetryableError(authrimError);
+      const obsolete = authrimError.code === 'no_tokens' || authrimError.code === 'invalid_state';
+      const willRetry = !obsolete && attempt < maxRetries && isRetryableError(authrimError);
 
       // Emit refresh failed event
       this.eventEmitter?.emit('token:refresh:failed', {
@@ -396,11 +514,11 @@ export class TokenManager {
 
       // Retry once for retryable errors
       if (willRetry) {
-        return this.doRefreshWithRetry(refreshToken, reason, attempt + 1);
+        return this.doRefreshWithRetry(refreshToken, reason, attempt + 1, context);
       }
 
       // Emit auth:required if refresh failed and not retryable
-      if (!isRetryableError(authrimError)) {
+      if (!obsolete && !isRetryableError(authrimError)) {
         this.eventEmitter?.emit('auth:required', {
           reason: 'refresh_failed',
           timestamp: Date.now(),
@@ -419,7 +537,20 @@ export class TokenManager {
    * @param refreshToken - Refresh token to use
    * @returns New token set
    */
-  private async doRefresh(refreshToken: string): Promise<TokenSet> {
+  private async assertRefreshCurrent(context: RefreshContext): Promise<TokenSet> {
+    const current = await this.getTokens();
+    if (
+      context.generation !== this.sessionGeneration ||
+      current?.refreshToken !== context.refreshToken ||
+      (this.lifecycle && (await this.lifecycle.capture()) !== context.sharedGeneration)
+    )
+      throw new AuthrimError('no_tokens', 'Session changed during refresh');
+    return current;
+  }
+
+  private async doRefresh(refreshToken: string, context: RefreshContext): Promise<TokenSet> {
+    const { generation, sharedGeneration } = context;
+    await this.assertRefreshCurrent(context);
     if (!this.discovery) {
       throw new AuthrimError('no_discovery', 'Discovery document not set');
     }
@@ -443,6 +574,8 @@ export class TokenManager {
         body: body.toString(),
       });
     } catch (error) {
+      await this.assertRefreshCurrent(context);
+      if (error instanceof AuthrimError) throw error;
       const authrimError = new AuthrimError('network_error', 'Token refresh request failed', {
         cause: error instanceof Error ? error : undefined,
       });
@@ -459,8 +592,16 @@ export class TokenManager {
       throw authrimError;
     }
 
+    const previous = await this.assertRefreshCurrent(context);
     if (!response.ok) {
       const errorData = response.data as unknown as Record<string, unknown>;
+      if (
+        errorData?.error === 'invalid_grant' ||
+        errorData?.error === 'refresh_token_reuse_detected'
+      ) {
+        if (!(await this.clearTokensIfCurrent(previous.accessToken, true)))
+          throw new AuthrimError('no_tokens', 'Session changed during refresh');
+      }
       const authrimError = new AuthrimError('refresh_error', 'Token refresh failed', {
         details: {
           status: response.status,
@@ -483,22 +624,17 @@ export class TokenManager {
 
     const tokenResponse = response.data;
 
-    // Calculate expiresAt
-    const now = Math.floor(Date.now() / 1000);
-    const expiresAt = tokenResponse.expires_in ? now + tokenResponse.expires_in : now + 3600;
+    const newTokens = tokenResponseToTokenSet(tokenResponse, previous);
 
-    // Build new token set (preserve old refresh token if new one not provided)
-    const newTokens: TokenSet = {
-      accessToken: tokenResponse.access_token,
-      tokenType: (tokenResponse.token_type as 'Bearer') ?? 'Bearer',
-      expiresAt,
-      refreshToken: tokenResponse.refresh_token ?? refreshToken,
-      idToken: tokenResponse.id_token,
-      scope: tokenResponse.scope,
-    };
-
-    // Save new tokens
-    await this.saveTokens(newTokens);
+    // A logout or newer login must not be overwritten by an old refresh.
+    if (generation !== this.sessionGeneration)
+      throw new AuthrimError('no_tokens', 'Session changed during refresh');
+    const persist = () => this.saveTokens(newTokens, undefined, generation);
+    if (this.lifecycle && sharedGeneration !== undefined)
+      await this.lifecycle.guard(sharedGeneration, persist, () =>
+        this.clearTokensIfCurrent(newTokens.accessToken)
+      );
+    else await persist();
 
     // Emit event with new format (no token values for security)
     this.eventEmitter?.emit('token:refreshed', {
@@ -604,6 +740,7 @@ export class TokenManager {
         body: body.toString(),
       });
     } catch (error) {
+      if (error instanceof AuthrimError) throw error;
       const authrimError = new AuthrimError('network_error', 'Token exchange request failed', {
         cause: error instanceof Error ? error : undefined,
       });
@@ -644,21 +781,7 @@ export class TokenManager {
 
     const tokenResponse = response.data;
 
-    // Calculate expiresAt
-    const now = Math.floor(Date.now() / 1000);
-    const expiresAt = tokenResponse.expires_in ? now + tokenResponse.expires_in : now + 3600;
-
-    const tokens: TokenSet = {
-      accessToken: tokenResponse.access_token,
-      tokenType: tokenResponse.token_type === 'DPoP' ? 'DPoP' : 'Bearer',
-      expiresAt,
-      refreshToken: tokenResponse.refresh_token,
-      refreshTokenExpiresAt: tokenResponse.refresh_token_expires_at_unix,
-      refreshTokenExpiresIn: tokenResponse.refresh_token_expires_in,
-      refreshTokenExpiresAtIso: tokenResponse.refresh_token_expires_at,
-      idToken: tokenResponse.id_token,
-      scope: tokenResponse.scope,
-    };
+    const tokens = tokenResponseToTokenSet(tokenResponse);
 
     const nativeSSO =
       tokenResponse.installation_id ||
@@ -706,10 +829,7 @@ export class TokenManager {
     request: NativeSSOTokenExchangeRequest
   ): Promise<TokenExchangeResult> {
     if (!request.dpopProof) {
-      throw new AuthrimError(
-        'invalid_request',
-        'Native SSO token exchange requires a DPoP proof'
-      );
+      throw new AuthrimError('invalid_request', 'Native SSO token exchange requires a DPoP proof');
     }
 
     return this.exchangeToken({
@@ -728,7 +848,9 @@ export class TokenManager {
   /**
    * Map short token type to URI (RFC 8693)
    */
-  private mapTokenTypeToUri(type: 'access_token' | 'refresh_token' | 'id_token' | 'device_secret'): string {
+  private mapTokenTypeToUri(
+    type: 'access_token' | 'refresh_token' | 'id_token' | 'device_secret'
+  ): string {
     return TOKEN_TYPE_URIS[type];
   }
 

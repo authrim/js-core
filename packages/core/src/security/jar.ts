@@ -38,6 +38,11 @@ export class JARBuilder {
   async buildRequestObject(options: JARRequestOptions): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     const lifetime = this.config.lifetime ?? 300; // 5 minutes default
+    if (!Number.isSafeInteger(lifetime) || lifetime <= 0 || lifetime > 3600)
+      throw new AuthrimError(
+        'configuration_error',
+        'Request object lifetime must be between 1 and 3600 seconds'
+      );
 
     // Build JWT header
     const header: Record<string, unknown> = {
@@ -62,6 +67,7 @@ export class JARBuilder {
       code_challenge: options.codeChallenge,
       code_challenge_method: options.codeChallengeMethod,
       iat: now,
+      nbf: now,
       exp: now + lifetime,
       jti: this.generateJti(),
     };

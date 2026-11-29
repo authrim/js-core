@@ -39,11 +39,10 @@ export class DPoPManager {
   private readonly config: DPoPManagerConfig;
   private keyPair: DPoPKeyPair | null = null;
   private serverNonce: string | null = null;
+  private readonly nonces = new Map<string, string>();
+  private initializing: Promise<void> | null = null;
 
-  constructor(
-    crypto: CryptoProvider & DPoPCryptoProvider,
-    config?: DPoPManagerConfig
-  ) {
+  constructor(crypto: CryptoProvider & DPoPCryptoProvider, config?: DPoPManagerConfig) {
     this.crypto = crypto;
     this.config = config ?? {};
   }
@@ -56,6 +55,17 @@ export class DPoPManager {
    * @throws AuthrimError with code 'dpop_key_generation_error' if key generation fails
    */
   async initialize(): Promise<void> {
+    if (this.keyPair) return;
+    if (this.initializing) return this.initializing;
+    this.initializing = this.initializeKey();
+    try {
+      await this.initializing;
+    } finally {
+      this.initializing = null;
+    }
+  }
+
+  private async initializeKey(): Promise<void> {
     // Check if crypto provider supports DPoP
     if (!this.crypto.generateDPoPKeyPair) {
       throw new AuthrimError(
@@ -75,15 +85,11 @@ export class DPoPManager {
 
     // Generate new key pair
     try {
-      this.keyPair = await this.crypto.generateDPoPKeyPair(
-        this.config.algorithm ?? 'ES256'
-      );
+      this.keyPair = await this.crypto.generateDPoPKeyPair(this.config.algorithm ?? 'ES256');
     } catch (error) {
-      throw new AuthrimError(
-        'dpop_key_generation_error',
-        'Failed to generate DPoP key pair',
-        { cause: error instanceof Error ? error : undefined }
-      );
+      throw new AuthrimError('dpop_key_generation_error', 'Failed to generate DPoP key pair', {
+        cause: error instanceof Error ? error : undefined,
+      });
     }
   }
 
@@ -105,11 +111,7 @@ export class DPoPManager {
    * @returns Signed DPoP proof JWT
    * @throws AuthrimError with code 'dpop_proof_generation_error' if proof generation fails
    */
-  async generateProof(
-    method: string,
-    uri: string,
-    options?: DPoPProofOptions
-  ): Promise<string> {
+  async generateProof(method: string, uri: string, options?: DPoPProofOptions): Promise<string> {
     if (!this.keyPair) {
       throw new AuthrimError(
         'dpop_proof_generation_error',
@@ -141,9 +143,11 @@ export class DPoPManager {
     if (options?.accessTokenHash) {
       claims.ath = options.accessTokenHash;
     }
-    if (options?.nonce ?? this.serverNonce) {
-      claims.nonce = options?.nonce ?? this.serverNonce ?? undefined;
-    }
+    const nonce =
+      options?.nonce ??
+      this.nonces.get(`${options?.nonceScope ?? 'resource_server'}:${url.origin}`) ??
+      (options?.nonceScope ? null : this.serverNonce);
+    if (nonce) claims.nonce = nonce;
 
     // Encode and sign
     try {
@@ -151,18 +155,14 @@ export class DPoPManager {
       const claimsB64 = stringToBase64url(JSON.stringify(claims));
       const signingInput = `${headerB64}.${claimsB64}`;
 
-      const signature = await this.keyPair.sign(
-        new TextEncoder().encode(signingInput)
-      );
+      const signature = await this.keyPair.sign(new TextEncoder().encode(signingInput));
       const signatureB64 = base64urlEncode(signature);
 
       return `${signingInput}.${signatureB64}`;
     } catch (error) {
-      throw new AuthrimError(
-        'dpop_proof_generation_error',
-        'Failed to generate DPoP proof',
-        { cause: error instanceof Error ? error : undefined }
-      );
+      throw new AuthrimError('dpop_proof_generation_error', 'Failed to generate DPoP proof', {
+        cause: error instanceof Error ? error : undefined,
+      });
     }
   }
 
@@ -174,8 +174,13 @@ export class DPoPManager {
    *
    * @param nonce - Server-provided nonce value
    */
-  handleNonceResponse(nonce: string): void {
-    this.serverNonce = nonce;
+  handleNonceResponse(
+    nonce: string,
+    uri?: string,
+    scope: 'authorization_server' | 'resource_server' = 'resource_server'
+  ): void {
+    if (uri) this.nonces.set(`${scope}:${new URL(uri).origin}`, nonce);
+    else this.serverNonce = nonce;
   }
 
   /**
@@ -227,6 +232,8 @@ export class DPoPManager {
    * Should be called on logout to clean up key material.
    */
   async clear(): Promise<void> {
+    if (this.initializing) await this.initializing.catch(() => undefined);
+    this.nonces.clear();
     if (this.crypto.clearDPoPKeyPair) {
       await this.crypto.clearDPoPKeyPair();
     }

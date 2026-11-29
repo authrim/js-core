@@ -56,11 +56,9 @@ export class JARMValidator {
     try {
       claims = await this.config.verifyJwt(response, discovery.issuer);
     } catch (error) {
-      throw new AuthrimError(
-        'jarm_signature_invalid',
-        'Failed to verify JARM response signature',
-        { cause: error instanceof Error ? error : undefined }
-      );
+      throw new AuthrimError('jarm_signature_invalid', 'Failed to verify JARM response signature', {
+        cause: error instanceof Error ? error : undefined,
+      });
     }
 
     // Validate issuer
@@ -94,18 +92,32 @@ export class JARMValidator {
 
     // Validate expiration
     const now = Math.floor(Date.now() / 1000);
-    if (claims.exp && claims.exp + clockSkew < now) {
-      throw new AuthrimError(
-        'jarm_validation_error',
-        'JARM response has expired'
-      );
+    if (
+      typeof claims.exp !== 'number' ||
+      !Number.isFinite(claims.exp) ||
+      claims.exp + clockSkew < now
+    ) {
+      throw new AuthrimError('jarm_validation_error', 'JARM response has expired');
     }
 
     // Validate iat if present (not in the future)
-    if (claims.iat && claims.iat - clockSkew > now) {
+    if (
+      claims.iat !== undefined &&
+      (typeof claims.iat !== 'number' ||
+        !Number.isFinite(claims.iat) ||
+        claims.iat - clockSkew > now)
+    ) {
+      throw new AuthrimError('jarm_validation_error', 'JARM response iat is in the future');
+    }
+
+    // Validate state (constant-time comparison)
+    if (typeof claims.state !== 'string' || !claims.state) {
+      throw new AuthrimError('jarm_validation_error', 'JARM response is missing state claim');
+    }
+    if (!timingSafeEqual(claims.state, options.expectedState)) {
       throw new AuthrimError(
         'jarm_validation_error',
-        'JARM response iat is in the future'
+        'JARM response state does not match expected state'
       );
     }
 
@@ -120,22 +132,8 @@ export class JARMValidator {
       });
     }
 
-    // Validate state (constant-time comparison)
-    if (!claims.state) {
-      throw new AuthrimError(
-        'jarm_validation_error',
-        'JARM response is missing state claim'
-      );
-    }
-    if (!timingSafeEqual(claims.state, options.expectedState)) {
-      throw new AuthrimError(
-        'jarm_validation_error',
-        'JARM response state does not match expected state'
-      );
-    }
-
     // Validate code is present
-    if (!claims.code) {
+    if (typeof claims.code !== 'string' || !claims.code) {
       throw new AuthrimError(
         'jarm_validation_error',
         'JARM response is missing authorization code'

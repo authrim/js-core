@@ -123,14 +123,16 @@ export interface User {
  * Session information
  */
 export interface Session {
-  /** Session ID */
-  id: string;
+  /** Optional public session identifier. Managed HttpOnly sessions may omit it. */
+  id?: string;
   /** User ID */
   userId: string;
   /** Session creation time (ISO 8601) */
   createdAt: string;
   /** Session expiration time (ISO 8601) */
   expiresAt: string;
+  /** Public backend session metadata; never a browser credential. */
+  data?: Record<string, unknown>;
   /** Last activity time (ISO 8601) */
   lastActiveAt?: string;
   /** User agent that created the session */
@@ -200,6 +202,8 @@ export interface DirectAuthError {
  * Passkey login options
  */
 export interface PasskeyLoginOptions {
+  /** Fresh proof from the configured Human Verification widget. */
+  humanVerificationResponse?: string;
   /** Use conditional UI (autofill) */
   conditional?: boolean;
   /** Mediation preference */
@@ -212,6 +216,10 @@ export interface PasskeyLoginOptions {
  * Passkey sign-up options
  */
 export interface PasskeySignUpOptions {
+  /** Registration screen attributes, keyed by the server field names. */
+  customFields?: Record<string, unknown>;
+  /** Fresh proof from the configured Human Verification widget. */
+  humanVerificationResponse?: string;
   /** User email */
   email: string;
   /** User display name */
@@ -268,6 +276,13 @@ export interface PasskeyCredential {
  * Email code send options
  */
 export interface EmailCodeSendOptions {
+  /** Registration screen attributes, keyed by the server field names. */
+  customFields?: Record<string, unknown>;
+  displayName?: string;
+  /** Fresh proof for this send/resend; never persisted by the SDK. */
+  humanVerificationResponse?: string;
+  /** Select the service's login or registration Flow. The server decides account eligibility. */
+  type?: 'login' | 'signup';
   /** Email locale for the message */
   locale?: string;
   /** Code length (default: 6) */
@@ -345,6 +360,7 @@ export interface DirectAuthLogoutOptions {
  * Passkey login start request
  */
 export interface PasskeyLoginStartRequest {
+  human_verification_response?: string;
   client_id: string;
   code_challenge: string;
   code_challenge_method: 'S256';
@@ -386,6 +402,8 @@ export interface PasskeyLoginFinishResponse {
  * Passkey signup start request
  */
 export interface PasskeySignupStartRequest {
+  human_verification_response?: string;
+  custom_fields?: Record<string, unknown>;
   client_id: string;
   email: string;
   display_name?: string;
@@ -434,6 +452,9 @@ export interface PasskeySignupFinishResponse {
  * Email code send request
  */
 export interface EmailCodeSendRequest {
+  human_verification_response?: string;
+  custom_fields?: Record<string, unknown>;
+  display_name?: string;
   client_id: string;
   email: string;
   code_challenge: string;

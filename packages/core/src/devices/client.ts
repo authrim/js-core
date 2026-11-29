@@ -7,7 +7,7 @@ export interface DeviceInventoryClientOptions {
 }
 
 export interface DeviceInventoryRequestOptions {
-  accessToken: string;
+  accessToken?: string;
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeout?: number;
@@ -150,7 +150,8 @@ export class DeviceInventoryClient {
   }
 }
 
-function bearerHeaders(accessToken: string): Record<string, string> {
+function bearerHeaders(accessToken?: string): Record<string, string> {
+  if (accessToken === undefined) return {};
   const token = accessToken.trim();
   if (!token) {
     throw new AuthrimError('invalid_request', 'accessToken is required');

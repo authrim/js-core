@@ -42,21 +42,13 @@ export interface PrivateKeyJwtCredentials {
 /**
  * No client authentication (public client)
  *
- * SECURITY: method='none' requires explicit opt-in via dangerouslyAllowInsecure
- * to ensure developers consciously choose to use public client authentication.
+ * Public browser and native clients use PKCE and do not hold client secrets.
  */
 export interface NoClientCredentials {
   /** Authentication method */
   method: 'none';
-  /**
-   * Required flag to acknowledge insecure client authentication
-   *
-   * Setting this to true acknowledges that:
-   * - The client cannot be authenticated securely
-   * - This should only be used for public clients (browser apps, native apps)
-   * - Tokens may be exposed to the user
-   */
-  dangerouslyAllowInsecure: true;
+  /** @deprecated Public clients are supported without this flag. */
+  dangerouslyAllowInsecure?: true;
 }
 
 /**

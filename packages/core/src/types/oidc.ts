@@ -7,6 +7,7 @@
  * https://openid.net/specs/openid-connect-discovery-1_0.html
  */
 export interface OIDCDiscoveryDocument {
+  authorization_response_iss_parameter_supported?: boolean;
   /** Issuer identifier (REQUIRED) */
   issuer: string;
   /** Authorization endpoint URL (REQUIRED) */
