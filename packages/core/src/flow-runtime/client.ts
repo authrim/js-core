@@ -36,6 +36,7 @@ export interface PersistFlowRuntimeStateOptions {
 
 export class FlowRuntimeClient {
   private readonly baseUrl: string;
+  private flowAuthorization: string | undefined;
   private readonly http: HttpClient;
   private readonly storage?: AuthrimStorage;
   private readonly storageKeyPrefix: string;
@@ -45,6 +46,57 @@ export class FlowRuntimeClient {
     this.http = options.http;
     this.storage = options.storage;
     this.storageKeyPrefix = options.storageKeyPrefix ?? 'authrim:flow-runtime';
+  }
+
+  /** Internal to a Flow session; never installs an RP bearer token. */
+  setAuthorization(authorization?: string): void {
+    this.flowAuthorization = authorization;
+  }
+
+  authenticate(
+    interactionId: string,
+    input: {
+      client_id: string;
+      direct_auth_artifact: string;
+      code_verifier: string;
+      channel: 'browser';
+      provider_id?: string;
+      contract_hash: string;
+      signature: string;
+    },
+    options?: FlowRuntimeRequestOptions
+  ): Promise<{ flow_authorization: string; expires_in: number }> {
+    return this.request(
+      `/api/v1/login/interactions/${encodeURIComponent(interactionId)}/authenticate`,
+      input,
+      options
+    );
+  }
+
+  sendEmailCode(
+    interactionId: string,
+    input: { email: string; step_id: string; contract_hash: string; signature: string }
+  ) {
+    return this.request<{ attempt_id: string; expires_in: number }>(
+      `/api/v1/login/interactions/${encodeURIComponent(interactionId)}/email-verification/send`,
+      input
+    );
+  }
+
+  verifyEmailCode(
+    interactionId: string,
+    input: {
+      attempt_id: string;
+      code: string;
+      step_id: string;
+      contract_hash: string;
+      signature: string;
+    }
+  ) {
+    return this.request<{ verified: boolean }>(
+      `/api/v1/login/interactions/${encodeURIComponent(interactionId)}/email-verification/verify`,
+      input
+    );
   }
 
   async start(
@@ -169,6 +221,9 @@ export class FlowRuntimeClient {
         method: 'POST',
         headers: {
           ...(options?.headers ?? {}),
+          ...(this.flowAuthorization
+            ? { 'X-Authrim-Flow-Authorization': this.flowAuthorization }
+            : {}),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),

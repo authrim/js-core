@@ -7,6 +7,7 @@ import type {
   FlowRuntimeStep,
   FlowRuntimeSubmitResponse,
   FlowRuntimeInput,
+  FlowRuntimeAuthenticationResult,
 } from './types.js';
 
 export interface FlowRuntimeView {
@@ -27,8 +28,27 @@ export interface FlowAuthenticationContext {
   readonly expiresAt?: number;
 }
 
+interface PendingFlowAuthentication {
+  authorization: string;
+  codeVerifier: string;
+  providerId?: string;
+  context: FlowAuthenticationContext;
+  method?: string;
+  generation?: string | null;
+}
+
+export interface FinalFlowAuthentication {
+  method?: string;
+  artifact: string;
+  codeVerifier: string;
+  providerId?: string;
+  context: FlowAuthenticationContext;
+}
+
 /** One service's runtime interaction. Contracts are always obtained from the server. */
-export class FlowRuntimeSession {
+export class FlowRuntimeSession<T = unknown> {
+  private flowAuthentication?: PendingFlowAuthentication;
+  private authenticatedResult?: T;
   private active: FlowRuntimeStartResponse | null = null;
   private output: FlowRuntimeSubmitResponse['output'] = null;
   private pending: Promise<unknown> | null = null;
@@ -37,6 +57,7 @@ export class FlowRuntimeSession {
   // screen. A back operation or a visit changed by another tab invalidates that permission.
   private authentication?: {
     context: FlowAuthenticationContext;
+    generation?: string | null;
     method?: string;
     stepId: string | null;
     visitId?: string | null;
@@ -49,8 +70,10 @@ export class FlowRuntimeSession {
       storage: AuthrimStorage;
       storageKey: string;
       scopes?: string[];
-      /** Token-only platforms cannot execute steps that require a managed browser session. */
+      /** @deprecated All profiles now support the complete service Flow. */
       authenticationOnly?: boolean;
+      authenticationGeneration?: () => Promise<string | null>;
+      onAuthenticated?: (proof: FinalFlowAuthentication) => Promise<T>;
     }
   ) {}
 
@@ -85,6 +108,9 @@ export class FlowRuntimeSession {
     return this.exclusive(async () => {
       // Explicit start is a new attempt. Automatic authentication uses signed resume instead.
       this.authentication = undefined;
+      this.flowAuthentication = undefined;
+      this.authenticatedResult = undefined;
+      this.options.client.setAuthorization();
       this.challengeId = undefined;
       this.output = null;
       return this.accept(
@@ -102,7 +128,9 @@ export class FlowRuntimeSession {
 
   get(): Promise<FlowRuntimeView | null> {
     return this.exclusive(() =>
-      this.active?.interaction.state === 'completed' ? Promise.resolve(this.view()) : this.resume()
+      this.active?.interaction.state === 'completed' && !this.flowAuthentication
+        ? Promise.resolve(this.view())
+        : this.resume()
     );
   }
 
@@ -114,9 +142,13 @@ export class FlowRuntimeSession {
           signature: this.active.signature,
           authorization_challenge_id: this.challengeId,
           authentication: this.authentication,
+          flow_authentication: this.flowAuthentication,
         }
       : this.readStored(await this.options.storage.get(this.options.storageKey));
     if (!stored) return null;
+    this.flowAuthentication = stored.flow_authentication;
+    if (this.flowAuthentication) await this.assertGeneration(this.flowAuthentication.generation);
+    this.options.client.setAuthorization(this.flowAuthentication?.authorization);
     // The signed resume cannot select a different app, Flow or interaction.
     const response = await this.options.client.start({
       resume_interaction_id: stored.interaction_id,
@@ -160,7 +192,8 @@ export class FlowRuntimeSession {
     contract_hash: string;
     signature: string;
     authorization_challenge_id?: string;
-    authentication?: FlowRuntimeSession['authentication'];
+    authentication?: FlowRuntimeSession<T>['authentication'];
+    flow_authentication?: PendingFlowAuthentication;
   } | null {
     if (!value) return null;
     try {
@@ -171,6 +204,12 @@ export class FlowRuntimeSession {
         ) &&
         (parsed.authorization_challenge_id === undefined ||
           typeof parsed.authorization_challenge_id === 'string') &&
+        (parsed.flow_authentication === undefined ||
+          (typeof parsed.flow_authentication.authorization === 'string' &&
+            parsed.flow_authentication.authorization.startsWith('flow_auth:') &&
+            typeof parsed.flow_authentication.codeVerifier === 'string' &&
+            /^[A-Za-z0-9._~-]{43,128}$/.test(parsed.flow_authentication.codeVerifier) &&
+            parsed.flow_authentication.context?.interactionId === parsed.interaction_id)) &&
         (parsed.authentication === undefined ||
           (parsed.authentication?.context?.interactionId === parsed.interaction_id &&
             typeof parsed.authentication.context.stepId === 'string' &&
@@ -224,6 +263,7 @@ export class FlowRuntimeSession {
     this.active = response;
     this.challengeId = authorizationChallengeId ?? this.challengeId;
     if (response.interaction.state === 'completed') {
+      await this.finishAuthentication(response.authentication);
       this.authentication = undefined;
       this.output = response.output ?? null;
       await this.options.storage.remove(this.options.storageKey);
@@ -241,6 +281,7 @@ export class FlowRuntimeSession {
         signature: response.signature,
         authorization_challenge_id: this.challengeId,
         authentication: this.authentication,
+        flow_authentication: this.flowAuthentication,
       })
     );
   }
@@ -267,7 +308,7 @@ export class FlowRuntimeSession {
   /** Never treats a missing/empty method list or another step as permission to authenticate. */
   async prepare(
     method: string,
-    kind: 'login' | 'registration',
+    kind?: 'login' | 'registration',
     aliases: string[] = [],
     options: { continuation?: boolean } = {}
   ): Promise<FlowAuthenticationContext> {
@@ -276,11 +317,12 @@ export class FlowRuntimeSession {
       if (!view)
         view = await this.accept(
           await this.options.client.start({
-            flow_kind: kind,
+            flow_kind: kind ?? 'login',
             client_id: this.options.clientId,
             scope: this.options.scopes,
           })
         );
+      kind ??= view.contract.flow_kind === 'registration' ? 'registration' : 'login';
       const step = view.step;
       if (options.continuation && this.authentication?.method === method) {
         const pending = this.authentication;
@@ -349,19 +391,6 @@ export class FlowRuntimeSession {
           'This authentication method is not allowed by the service Flow',
           { details: { httpStatus: 403 } }
         );
-      if (
-        this.options.authenticationOnly &&
-        (view.contract.ui.steps.some(
-          (s) => s.render && s.id !== step.id && s.component !== 'completion'
-        ) ||
-          (step.content?.consent_policy &&
-            Array.isArray((step.content.consent_policy as { items?: unknown[] }).items) &&
-            (step.content.consent_policy as { items: unknown[] }).items.length > 0))
-      )
-        throw new AuthrimError(
-          'interaction_required',
-          'This Flow requires managed-session steps; use the hosted authorization flow or a configured cookie backend'
-        );
       const context = Object.freeze({
         interactionId: view.interaction.id,
         stepId: step.id,
@@ -370,10 +399,204 @@ export class FlowRuntimeSession {
         authorizationChallengeId: this.challengeId,
         expiresAt: view.interaction.expires_at,
       });
-      this.authentication = { context, method, stepId: step.id, visitId: context.visitId };
+      this.authentication = {
+        context,
+        method,
+        stepId: step.id,
+        visitId: context.visitId,
+        ...(this.options.authenticationGeneration
+          ? { generation: await this.options.authenticationGeneration() }
+          : {}),
+      };
       await this.persist();
       return context;
     });
+  }
+
+  /** Verify credentials without issuing application tokens, then continue the saved Flow. */
+  async authenticate(
+    context: FlowAuthenticationContext,
+    artifact: string,
+    codeVerifier: string,
+    providerId?: string
+  ): Promise<{ view: FlowRuntimeView; result?: T }> {
+    const pending =
+      this.flowAuthentication ??
+      this.readStored(await this.options.storage.get(this.options.storageKey))?.flow_authentication;
+    if (pending) {
+      if (
+        pending.context.interactionId !== context.interactionId ||
+        pending.context.stepId !== context.stepId ||
+        pending.context.visitId !== context.visitId ||
+        pending.context.kind !== context.kind ||
+        pending.context.authorizationChallengeId !== context.authorizationChallengeId ||
+        pending.codeVerifier !== codeVerifier ||
+        pending.providerId !== providerId
+      )
+        throw new AuthrimError('invalid_state', 'The credential belongs to another Flow attempt');
+      await this.get();
+      return this.exclusive(async () => {
+        await this.advanceAuthenticated();
+        return { view: this.view(), result: this.authenticatedResult };
+      });
+    }
+    await this.assertCurrent(context);
+    return this.exclusive(async () => {
+      const epoch = this.generation;
+      const generation = this.authentication?.generation;
+      await this.assertGeneration(generation);
+      const response = await this.options.client.authenticate(context.interactionId, {
+        client_id: this.options.clientId,
+        direct_auth_artifact: artifact,
+        code_verifier: codeVerifier,
+        channel: 'browser',
+        provider_id: providerId,
+        contract_hash: this.active!.contract_hash,
+        signature: this.active!.signature,
+      });
+      if (epoch !== this.generation)
+        throw new AuthrimError('invalid_state', 'The Flow was cleared during authentication');
+      if (!response.flow_authorization?.startsWith('flow_auth:') || response.expires_in <= 0)
+        throw new AuthrimError('invalid_response', 'Invalid Flow authentication response');
+      await this.assertGeneration(generation);
+      this.authenticatedResult = undefined;
+      this.flowAuthentication = {
+        generation,
+        authorization: response.flow_authorization,
+        codeVerifier,
+        providerId,
+        context,
+        method: this.authentication?.method,
+      };
+      this.options.client.setAuthorization(response.flow_authorization);
+      await this.persist();
+      await this.resume();
+      await this.advanceAuthenticated();
+      return { view: this.view(), result: this.authenticatedResult };
+    });
+  }
+
+  sendEmailCode(email: string): Promise<{ attemptId: string; expiresIn: number }> {
+    return this.exclusive(async () => {
+      await this.resume();
+      const view = this.view();
+      if (!this.flowAuthentication || view.step?.component !== 'email_verification')
+        throw new AuthrimError(
+          'invalid_state',
+          'Email verification is not the active authenticated Flow step'
+        );
+      const result = await this.options.client.sendEmailCode(view.interaction.id, {
+        email,
+        step_id: view.step.id,
+        contract_hash: this.active!.contract_hash,
+        signature: this.active!.signature,
+      });
+      if (!result.attempt_id || !Number.isFinite(result.expires_in) || result.expires_in <= 0)
+        throw new AuthrimError('invalid_response', 'Invalid Flow email verification response');
+      return { attemptId: result.attempt_id, expiresIn: result.expires_in };
+    });
+  }
+
+  verifyEmailCode(attemptId: string, code: string): Promise<FlowRuntimeView> {
+    return this.exclusive(async () => {
+      await this.resume();
+      const view = this.view();
+      if (!this.flowAuthentication || view.step?.component !== 'email_verification')
+        throw new AuthrimError(
+          'invalid_state',
+          'Email verification is not the active authenticated Flow step'
+        );
+      const result = await this.options.client.verifyEmailCode(view.interaction.id, {
+        attempt_id: attemptId,
+        code,
+        step_id: view.step.id,
+        contract_hash: this.active!.contract_hash,
+        signature: this.active!.signature,
+      });
+      if (result.verified !== true)
+        throw new AuthrimError('invalid_response', 'Email ownership was not verified');
+      await this.acceptSubmit(
+        await this.options.client.submit(view.interaction.id, {
+          step_id: view.step.id,
+          node_id: view.step.source_node_id,
+          selected_handle: 'verified',
+          visit_id: view.interaction.current_visit_id ?? undefined,
+          contract_hash: this.active!.contract_hash,
+          signature: this.active!.signature,
+        })
+      );
+      await this.advanceAuthenticated();
+      return this.view();
+    });
+  }
+
+  private async assertGeneration(generation?: string | null) {
+    if (
+      this.options.authenticationGeneration &&
+      (await this.options.authenticationGeneration()) !== generation
+    )
+      throw new AuthrimError(
+        'invalid_state',
+        'The Flow authentication was invalidated by sign-out'
+      );
+  }
+
+  private async finishAuthentication(result?: FlowRuntimeAuthenticationResult) {
+    const pending = this.flowAuthentication;
+    if (!pending) return;
+    await this.assertGeneration(pending.generation);
+    if (!result || !result.direct_auth_artifact || result.expires_in <= 0)
+      throw new AuthrimError('invalid_response', 'Completed Flow is missing its final credential');
+    if (!this.options.onAuthenticated)
+      throw new AuthrimError('configuration_error', 'A Flow token finalizer is required');
+    this.authenticatedResult = await this.options.onAuthenticated({
+      method: pending.method,
+      artifact: result.direct_auth_artifact,
+      codeVerifier: pending.codeVerifier,
+      providerId: pending.providerId,
+      context: pending.context,
+    });
+    this.flowAuthentication = undefined;
+    this.options.client.setAuthorization();
+  }
+
+  private async advanceAuthenticated(): Promise<void> {
+    for (
+      let i = 0;
+      i < 20 && this.flowAuthentication && this.active?.interaction.state === 'active';
+      i++
+    ) {
+      const view = this.view(),
+        step = view.step;
+      if (!step) return;
+      let selected: string | undefined;
+      if (step.component === 'completion') selected = 'completed';
+      else if (
+        ['authentication_method_selector', 'registration_method_selector'].includes(step.component)
+      )
+        selected = this.flowAuthentication.method;
+      else if (
+        step.component === 'email_verification' &&
+        this.flowAuthentication.method === 'mail_otp'
+      )
+        selected = 'verified';
+      else if (step.render !== false) return;
+      try {
+        await this.acceptSubmit(
+          await this.options.client.submit(view.interaction.id, {
+            step_id: step.id,
+            node_id: step.source_node_id,
+            selected_handle: selected,
+            visit_id: view.interaction.current_visit_id ?? undefined,
+            contract_hash: this.active!.contract_hash,
+            signature: this.active!.signature,
+          })
+        );
+      } catch (error) {
+        if (error instanceof AuthrimError && error.details?.category === 'recoverable') return;
+        throw error;
+      }
+    }
   }
 
   private screenOffersMethod(step: FlowRuntimeStep, method: string, aliases: string[]): boolean {
@@ -431,7 +654,7 @@ export class FlowRuntimeSession {
         throw new AuthrimError('invalid_state', 'The form belongs to an earlier Flow visit');
       if (!current.step || current.completed)
         throw new AuthrimError('invalid_state', 'No active Flow step');
-      return this.acceptSubmit(
+      await this.acceptSubmit(
         await this.options.client.submit(current.interaction.id, {
           step_id: current.step.id,
           node_id: current.step.source_node_id,
@@ -442,6 +665,8 @@ export class FlowRuntimeSession {
           input: input.input,
         })
       );
+      await this.advanceAuthenticated();
+      return this.view();
     });
   }
 
@@ -500,6 +725,7 @@ export class FlowRuntimeSession {
       back_screens: result.back_screens,
     };
     if (result.completed) {
+      await this.finishAuthentication(result.authentication);
       this.authentication = undefined;
       await this.options.storage.remove(this.options.storageKey);
     } else await this.persist();
@@ -513,6 +739,9 @@ export class FlowRuntimeSession {
 
   private async clearState(): Promise<void> {
     this.authentication = undefined;
+    this.flowAuthentication = undefined;
+    this.authenticatedResult = undefined;
+    this.options.client.setAuthorization();
     this.active = null;
     this.output = null;
     this.challengeId = undefined;

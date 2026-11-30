@@ -9,6 +9,7 @@ export {
   FlowRuntimeSession,
   type FlowRuntimeView,
   type FlowAuthenticationContext,
+  type FinalFlowAuthentication,
 } from './session.js';
 export {
   getExternalProviderHandleAliases,
@@ -27,6 +28,7 @@ export type {
   FlowRuntimeConsentPolicyOption,
   FlowRuntimeContract,
   FlowRuntimeEmailVerificationChallenge,
+  FlowRuntimeAuthenticationResult,
   FlowRuntimeFailureBody,
   FlowRuntimeInteraction,
   FlowRuntimeStartRequest,
