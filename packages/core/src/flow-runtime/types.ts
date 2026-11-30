@@ -110,7 +110,13 @@ export interface FlowRuntimeStartRequest {
   signature?: string;
 }
 
+export interface FlowRuntimeAuthenticationResult {
+  direct_auth_artifact: string;
+  expires_in: number;
+}
+
 export interface FlowRuntimeStartResponse {
+  authentication?: FlowRuntimeAuthenticationResult;
   schema_version: string;
   interaction: FlowRuntimeInteraction;
   assignment?: {
@@ -146,6 +152,7 @@ export interface FlowRuntimeSubmitRequest {
 }
 
 export interface FlowRuntimeSubmitResponse {
+  authentication?: FlowRuntimeAuthenticationResult;
   schema_version: string;
   interaction: FlowRuntimeInteraction;
   step: FlowRuntimeStep | null;

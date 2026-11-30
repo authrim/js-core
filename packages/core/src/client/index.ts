@@ -1251,7 +1251,12 @@ export class AuthrimClient {
       options.method !== 'POST'
     )
       throw new AuthrimError('origin_not_allowed', 'Invalid handoff endpoint');
-    return this.protocolHttp.proof<T>(url, options);
+    // Handoff requires possession even when token-endpoint DPoP is disabled (cookie mode).
+    return new ProtocolHttpClient(this.config.http, {
+      clientId: this.config.clientId,
+      fapi: false,
+      dpop: () => this.getOrCreateDPoPManager(),
+    }).proof<T>(url, options);
   }
 
   /** Authenticated requests are limited to the issuer and configured API origins. */

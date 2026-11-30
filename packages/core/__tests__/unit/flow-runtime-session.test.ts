@@ -431,4 +431,163 @@ describe('service Flow session', () => {
       }
     }
   );
+  it.each(['get', 'authenticate'] as const)(
+    'retries finalization through %s after reload without issuing early',
+    async (retry) => {
+      let current = 'auth',
+        finalized = 0,
+        failOnce = true;
+      const view = () => ({
+        ...contract(),
+        interaction: {
+          ...contract().interaction,
+          current_step_id: current === 'done' ? null : current,
+          state: current === 'done' ? 'completed' : 'active',
+        },
+        contract: {
+          ...contract().contract,
+          ui: {
+            steps: [
+              ...contract().contract.ui.steps,
+              {
+                id: 'consent',
+                source_node_id: 'consent',
+                component: 'consent_policy',
+                render: true,
+              },
+            ],
+          },
+        },
+        ...(current === 'done'
+          ? {
+              authentication: { direct_auth_artifact: 'final-proof', expires_in: 60 },
+              output: { action: 'complete' },
+            }
+          : {}),
+      });
+      http.setHandler((url, options) => {
+        if (url.endsWith('/authenticate'))
+          return {
+            ok: true,
+            status: 200,
+            data: { flow_authorization: 'flow_auth:only-this-flow', expires_in: 600 },
+          };
+        if (url.endsWith('/submit')) {
+          expect(options?.headers?.['X-Authrim-Flow-Authorization']).toBe(
+            'flow_auth:only-this-flow'
+          );
+          current = current === 'auth' ? 'consent' : 'done';
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              interaction: view().interaction,
+              completed: current === 'done',
+              step: current === 'consent' ? view().contract.ui.steps[1] : null,
+              output: null,
+              ...(current === 'done'
+                ? {
+                    authentication: { direct_auth_artifact: 'final-proof', expires_in: 60 },
+                    output: { action: 'complete' },
+                  }
+                : {}),
+            },
+          };
+        }
+        return { ok: true, status: 200, data: view() };
+      });
+      const create = () =>
+        new FlowRuntimeSession({
+          client: new FlowRuntimeClient({ issuer: 'https://auth.example', http }),
+          clientId: 'app-a',
+          storage,
+          storageKey: 'flow',
+          onAuthenticated: async (proof) => {
+            expect(current).toBe('done');
+            expect(proof.artifact).toBe('final-proof');
+            if (failOnce) {
+              failOnce = false;
+              throw new Error('transport unavailable');
+            }
+            return ++finalized;
+          },
+        });
+      const flow = create(),
+        context = await flow.prepare('passkey', 'login');
+      const pending = await flow.authenticate(context, 'credential-proof', 'a'.repeat(43));
+      expect(pending.view.step?.id).toBe('consent');
+      expect(finalized).toBe(0);
+      await expect(
+        flow.authenticate({ ...context, interactionId: 'another-flow' }, 'proof', 'a'.repeat(43))
+      ).rejects.toMatchObject({ code: 'invalid_state' });
+      await expect(flow.authenticate(context, 'proof', 'b'.repeat(43))).rejects.toMatchObject({
+        code: 'invalid_state',
+      });
+      const reloaded = create();
+      expect((await reloaded.get())?.step?.id).toBe('consent');
+      await expect(reloaded.submit({ selectedHandle: 'accepted' })).rejects.toThrow(
+        'transport unavailable'
+      );
+      expect(storage.store.has('flow')).toBe(true);
+      const calls = http.calls.filter((call) => call.url.endsWith('/authenticate')).length;
+      const recovered =
+        retry === 'get'
+          ? await reloaded.get()
+          : (await reloaded.authenticate(context, 'credential-proof', 'a'.repeat(43))).view;
+      expect(recovered?.completed).toBe(true);
+      expect(http.calls.filter((call) => call.url.endsWith('/authenticate'))).toHaveLength(calls);
+      expect(finalized).toBe(1);
+      expect(storage.store.has('flow')).toBe(false);
+    }
+  );
+
+  it('rejects a restored pending authentication after another client signs out', async () => {
+    let generation: string | null = null;
+    http.setHandler((url) =>
+      url.endsWith('/authenticate')
+        ? {
+            ok: true,
+            status: 200,
+            data: { flow_authorization: 'flow_auth:bounded', expires_in: 600 },
+          }
+        : {
+            ok: true,
+            status: 200,
+            data: {
+              ...contract(),
+              contract: {
+                ...contract().contract,
+                ui: {
+                  steps: [
+                    {
+                      ...contract().contract.ui.steps[0],
+                      component: 'screen',
+                      config: {
+                        output_handles: ['passkey'],
+                        screen: { fields: [{ block_type: 'auth_widget', auth_method: 'passkey' }] },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }
+    );
+    const create = () =>
+      new FlowRuntimeSession({
+        client: new FlowRuntimeClient({ issuer: 'https://auth.example', http }),
+        clientId: 'app-a',
+        storage,
+        storageKey: 'flow',
+        authenticationGeneration: async () => generation,
+        onAuthenticated: async () => {
+          throw Error('must not finalize');
+        },
+      });
+    const flow = create(),
+      context = await flow.prepare('passkey', 'login');
+    await flow.authenticate(context, 'proof', 'a'.repeat(43));
+    generation = 'logged-out';
+    await expect(create().get()).rejects.toMatchObject({ code: 'invalid_state' });
+  });
 });
