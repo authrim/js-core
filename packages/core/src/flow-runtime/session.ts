@@ -150,19 +150,34 @@ export class FlowRuntimeSession<T = unknown> {
     if (this.flowAuthentication) await this.assertGeneration(this.flowAuthentication.generation);
     this.options.client.setAuthorization(this.flowAuthentication?.authorization);
     // The signed resume cannot select a different app, Flow or interaction.
-    const response = await this.options.client.start({
-      resume_interaction_id: stored.interaction_id,
-      contract_hash: stored.contract_hash,
-      signature: stored.signature,
-      ...(stored.authentication?.context.visitId &&
-        stored.authentication.method && {
-          resume_authentication: {
-            step_id: stored.authentication.context.stepId,
-            visit_id: stored.authentication.context.visitId,
-            method: stored.authentication.method,
-          },
-        }),
-    });
+    let response: FlowRuntimeStartResponse;
+    try {
+      response = await this.options.client.start({
+        resume_interaction_id: stored.interaction_id,
+        contract_hash: stored.contract_hash,
+        signature: stored.signature,
+        ...(stored.authentication?.context.visitId &&
+          stored.authentication.method && {
+            resume_authentication: {
+              step_id: stored.authentication.context.stepId,
+              visit_id: stored.authentication.context.visitId,
+              method: stored.authentication.method,
+            },
+          }),
+      });
+    } catch (error) {
+      // Only a definitive missing/expired interaction is absence. Keep transport, policy and
+      // signature failures visible; never select another Flow or discard a recoverable attempt.
+      if (
+        error instanceof AuthrimError &&
+        error.details?.httpStatus === 404 &&
+        error.details.originalError === 'interaction_not_found'
+      ) {
+        await this.clearState();
+        return null;
+      }
+      throw error;
+    }
     if (response.interaction.id !== stored.interaction_id)
       throw new AuthrimError('invalid_response', 'Flow resume changed interaction');
     if ('authentication' in stored) this.authentication = stored.authentication;

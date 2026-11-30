@@ -96,6 +96,40 @@ describe('service Flow session', () => {
     await expect(session().get()).rejects.toMatchObject({ code: 'invalid_state' });
   });
 
+  it.each([false, true])(
+    'clears a definitively expired interaction (reload=%s) without starting a Flow',
+    async (reload) => {
+      const first = session();
+      await first.start();
+      await storage.set('other-client', 'keep');
+      const flow = reload ? session() : first;
+      http.setHandler(() => ({
+        ok: false,
+        status: 404,
+        data: { error: 'interaction_not_found', error_code: 'AR_FLOW_RUNTIME_ERROR' },
+      }));
+      const count = http.calls.length;
+      expect(await flow.get()).toBeNull();
+      expect(http.calls.length).toBe(count + 1);
+      expect(await storage.get('flow')).toBeNull();
+      expect(await storage.get('other-client')).toBe('keep');
+      expect(await flow.get()).toBeNull();
+      expect(http.calls.length).toBe(count + 1);
+    }
+  );
+
+  it.each([
+    [503, 'interaction_not_found'],
+    [404, 'flow_not_found'],
+    [403, 'invalid_signature'],
+  ])('preserves the attempt and surfaces %s/%s', async (status, error) => {
+    await session().start();
+    const stored = await storage.get('flow');
+    http.setHandler(() => ({ ok: false, status, data: { error } }));
+    await expect(session().get()).rejects.toBeDefined();
+    expect(await storage.get('flow')).toBe(stored);
+  });
+
   it('returns an independent view and rejects an operation cleared during its request', async () => {
     const flow = session();
     const view = await flow.start();
