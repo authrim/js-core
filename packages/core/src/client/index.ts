@@ -254,7 +254,10 @@ export class AuthrimClient {
     // Calculate hashes for storage keys
     const hashLength = this.config.hashOptions.hashLength;
     this.issuerHash = await hashForKey(this.config.crypto, this.normalizedIssuer, hashLength);
-    this.clientIdHash = await hashForKey(this.config.crypto, this.config.clientId, hashLength);
+    const clientScopeKey = this.config.tenantId
+      ? `${this.config.clientId}:${this.config.tenantId}`
+      : this.config.clientId;
+    this.clientIdHash = await hashForKey(this.config.crypto, clientScopeKey, hashLength);
 
     // Initialize state manager
     this.stateManager = new StateManager(
@@ -618,7 +621,11 @@ export class AuthrimClient {
    * @param callbackUrl - Callback URL or query string
    * @returns Token set
    */
-  async handleCallback(callbackUrl: string, expectedState?: string): Promise<TokenSet> {
+  async handleCallback(
+    callbackUrl: string,
+    expectedState?: string,
+    options?: { operationId?: string }
+  ): Promise<TokenSet> {
     this.ensureInitialized();
     const context = await this.captureAuthentication();
 
@@ -694,7 +701,7 @@ export class AuthrimClient {
         'jarm_validation_error',
         'Signed response required for this transaction'
       );
-    const operationId = authState.operationId;
+    const operationId = options?.operationId ?? authState.operationId;
 
     // Emit callback received event with operationId
     this.events.emit('auth:callback', {

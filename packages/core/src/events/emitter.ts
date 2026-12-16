@@ -64,6 +64,23 @@ export class EventEmitter {
     }
   }
 
+  private reportHandlerError(event: AuthrimEventName, error: unknown): void {
+    // For non-error events, emit an 'error' event
+    // For 'error' events, silently ignore to prevent infinite recursion
+    if (event !== 'error') {
+      const authrimError =
+        error instanceof AuthrimError
+          ? error
+          : new AuthrimError('event_handler_error', 'Event handler threw an error', {
+              cause: error instanceof Error ? error : undefined,
+            });
+      this.emit('error', {
+        error: authrimError,
+        context: `Error in event handler for '${event}'`,
+      });
+    }
+  }
+
   /**
    * Emit an event
    *
@@ -73,27 +90,17 @@ export class EventEmitter {
   emit<T extends AuthrimEventName>(event: T, data: AuthrimEvents[T]): void {
     const handlers = this.listeners.get(event);
     if (handlers) {
-      for (const handler of handlers) {
+      for (const handler of [...handlers]) {
         try {
-          handler(data);
-        } catch (error) {
-          // Don't throw - one handler failure shouldn't affect others
-          // For non-error events, emit an 'error' event
-          // For 'error' events, silently ignore to prevent infinite recursion
-          if (event !== 'error') {
-            const authrimError =
-              error instanceof AuthrimError
-                ? error
-                : new AuthrimError('event_handler_error', 'Event handler threw an error', {
-                    cause: error instanceof Error ? error : undefined,
-                  });
-            this.emit('error', {
-              error: authrimError,
-              context: `Error in event handler for '${event}'`,
+          const result: unknown = handler(data);
+          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+            void (result as PromiseLike<unknown>).then(undefined, (error: unknown) => {
+              this.reportHandlerError(event, error);
             });
           }
-          // For 'error' event handlers that throw, we silently ignore
-          // to maintain platform-agnostic behavior (no console dependency)
+        } catch (error) {
+          // Don't throw - one handler failure shouldn't affect others
+          this.reportHandlerError(event, error);
         }
       }
     }

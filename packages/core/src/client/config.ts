@@ -93,6 +93,11 @@ export interface AuthrimClientConfig {
   clientId: string;
 
   /**
+   * Optional tenant identifier used to isolate storage keys on multi-tenant origins.
+   */
+  tenantId?: string;
+
+  /**
    * HTTP client implementation
    *
    * Required for @authrim/core.
@@ -196,8 +201,10 @@ export interface ResolvedConfig extends Required<
     | 'requestObject'
     | 'resource'
     | 'audience'
+    | 'tenantId'
   >
 > {
+  tenantId?: string;
   clientAuthentication?: ClientCredentials;
   verifyJwt?: JwtVerifier;
   requestObject?: JARBuilderConfig;

@@ -92,6 +92,59 @@ describe('Storage Keys', () => {
         STORAGE_KEYS.authStatePrefix(issuerBHash, clientHash)
       );
     });
+
+    it('should isolate storage keys by tenantId on the same issuer and clientId and route async listener rejections to error', async () => {
+      const crypto = createMockCrypto();
+      const sharedStorage = createMockStorage();
+      const http = createMockHttp();
+      const issuer = 'https://auth.example.com';
+
+      http.setHandler(() => ({
+        ok: true,
+        status: 200,
+        data: createMockDiscoveryDocument(issuer),
+      }));
+
+      const tenantAClient = await createAuthrimClient({
+        issuer,
+        clientId: 'shared-web-client',
+        tenantId: 'tenant-a',
+        http,
+        crypto,
+        storage: sharedStorage,
+      });
+      const tenantBClient = await createAuthrimClient({
+        issuer,
+        clientId: 'shared-web-client',
+        tenantId: 'tenant-b',
+        http,
+        crypto,
+        storage: sharedStorage,
+      });
+
+      await tenantAClient.token.setTokens({
+        accessToken: 'token-tenant-a',
+        tokenType: 'Bearer',
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      });
+
+      expect((await tenantAClient.token.getTokens())?.accessToken).toBe('token-tenant-a');
+      expect(await tenantBClient.token.getTokens()).toBeNull();
+
+      await tenantBClient.logout();
+      expect((await tenantAClient.token.getTokens())?.accessToken).toBe('token-tenant-a');
+
+      const capturedErrors: string[] = [];
+      tenantAClient.on('error', ({ context }) => {
+        capturedErrors.push(context ?? '');
+      });
+      tenantAClient.on('session:ended', () => {
+        return Promise.reject(new Error('async listener boom')) as unknown as void;
+      });
+      await tenantAClient.logout();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(capturedErrors).toContain("Error in event handler for 'session:ended'");
+    });
   });
 
   describe('Client Initialization - Acceptance Criteria #7', () => {
