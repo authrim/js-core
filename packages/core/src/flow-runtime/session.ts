@@ -35,6 +35,7 @@ interface PendingFlowAuthentication {
   context: FlowAuthenticationContext;
   method?: string;
   generation?: string | null;
+  operationId?: string;
 }
 
 export interface FinalFlowAuthentication {
@@ -43,6 +44,7 @@ export interface FinalFlowAuthentication {
   codeVerifier: string;
   providerId?: string;
   context: FlowAuthenticationContext;
+  operationId?: string;
 }
 
 /** One service's runtime interaction. Contracts are always obtained from the server. */
@@ -224,6 +226,8 @@ export class FlowRuntimeSession<T = unknown> {
             parsed.flow_authentication.authorization.startsWith('flow_auth:') &&
             typeof parsed.flow_authentication.codeVerifier === 'string' &&
             /^[A-Za-z0-9._~-]{43,128}$/.test(parsed.flow_authentication.codeVerifier) &&
+            (parsed.flow_authentication.operationId === undefined ||
+              typeof parsed.flow_authentication.operationId === 'string') &&
             parsed.flow_authentication.context?.interactionId === parsed.interaction_id)) &&
         (parsed.authentication === undefined ||
           (parsed.authentication?.context?.interactionId === parsed.interaction_id &&
@@ -433,7 +437,8 @@ export class FlowRuntimeSession<T = unknown> {
     context: FlowAuthenticationContext,
     artifact: string,
     codeVerifier: string,
-    providerId?: string
+    providerId?: string,
+    operationId?: string
   ): Promise<{ view: FlowRuntimeView; result?: T }> {
     const pending =
       this.flowAuthentication ??
@@ -482,6 +487,7 @@ export class FlowRuntimeSession<T = unknown> {
         providerId,
         context,
         method: this.authentication?.method,
+        operationId,
       };
       this.options.client.setAuthorization(response.flow_authorization);
       await this.persist();
@@ -570,6 +576,7 @@ export class FlowRuntimeSession<T = unknown> {
       codeVerifier: pending.codeVerifier,
       providerId: pending.providerId,
       context: pending.context,
+      operationId: pending.operationId,
     });
     this.flowAuthentication = undefined;
     this.options.client.setAuthorization();

@@ -204,6 +204,7 @@ export type AuthrimErrorCode =
   | 'state_mismatch'
   | 'popup_blocked'
   | 'popup_closed'
+  | 'interaction_in_progress'
   | 'invalid_response'
   | 'invalid_callback'
   // Direct Auth errors
@@ -1136,6 +1137,12 @@ const ERROR_META_MAP: Record<AuthrimErrorCode, AuthrimErrorMeta> = {
     retryAfterMs: 0,
     maxRetries: 1,
     userAction: 'retry',
+    severity: 'warning',
+  },
+  interaction_in_progress: {
+    transient: false,
+    retryable: false,
+    userAction: 'none',
     severity: 'warning',
   },
 
